@@ -1,0 +1,95 @@
+# Qwen3.5-0.8B 文本推理
+
+[架构](../../README.md) · [HF 导入契约](../../docs/hf-import.md) · [原有 CPU 与方言实验](../mlir/README.md)
+
+在 NVIDIA H20 上，`generate.py` 已用官方权重完成单请求 BF16 文本生成。输入 `请只用一句话回答：中国的首都是哪里？` 得到 `北京。`，输出 ID 为 `[98116, 1710, 248046]`，末项是 `<|im_end|>`。`verify.py` 另行加载 Transformers 模型作为独立参考。
+
+单行 Decode 另有[四后端状态衰减候选](../../docs/qwen35-backends.md)，通过 `--decay` 显式启用。PyTorch、Triton、独立 CUDA 和 IREE 生成的 PTX 都已在 H20 上完成整模 eager 和分段 Graph 验证。
+
+[校正与读出融合](../../docs/qwen35-fusion.md) 可通过 `--fusion fused.update_readout@1` 显式启用。CPU 实现使用 IREE 运行时，H20 实现由 NVCC 独立编译。两条路径的数值和计时分别记录在 [RFC 0004](../../docs/qwen35-implementations.md)。
+
+[本机 RSI Agent](../../docs/qwen35-rsi.md) 从融合实验观测生成受限 Transform 配方，按严格数值和配对计时决定是否保留新绑定。运行 `uv run --no-project --python 3.12 examples/qwen35/rsi_agent.py "$MODEL" --output build/rsi/new-run`，每轮使用新目录。
+
+## 复现
+
+在仓库根目录执行。使用已分配的一张 GPU。脚本要求只暴露这一张卡，至少剩余 10 GiB，PyTorch allocator 上限设为该卡容量的 8%。该限制按 H20 设置。小显存设备需另行评估。
+
+```bash
+# 不需要权重或 GPU 的导入、形状与绑定测试
+uv run --no-project --python 3.12 examples/qwen35/test_import.py
+
+# 选有足够空间的用户目录。已有相同环境可直接激活。
+R=$(mktemp -d "${WORK:-$HOME}/rsinfra-qwen35.XXXXXXXX")
+uv venv --python 3.12 "$R/.venv"
+source "$R/.venv/bin/activate"
+uv pip install --torch-backend=cu130 -r examples/qwen35/requirements.txt
+export MODEL="$R/model"
+export XDG_CACHE_HOME="$R/cache"
+rev=2fc06364715b967f1860aea9cf38778875588b17
+hf download Qwen/Qwen3.5-0.8B config.json tokenizer_config.json tokenizer.json chat_template.jinja \
+  model.safetensors.index.json model.safetensors-00001-of-00001.safetensors \
+  --revision "$rev" --local-dir "$MODEL"
+```
+
+如果当前网络只能访问 ModelScope，可从 Qwen 官方仓库获取相同文件。以下命令使用空的 `$MODEL` 目录。导入器会核对固定的六份 SHA-256，若 `master` 已变化则拒绝加载。
+
+```bash
+mkdir -p "$MODEL"
+for f in config.json tokenizer_config.json tokenizer.json chat_template.jinja \
+         model.safetensors.index.json model.safetensors-00001-of-00001.safetensors; do
+  test ! -e "$MODEL/$f" || exit 1
+  curl -fsSL --retry 3 "https://modelscope.cn/models/Qwen/Qwen3.5-0.8B/resolve/master/$f" \
+    -o "$MODEL/$f.part" && mv "$MODEL/$f.part" "$MODEL/$f" || exit 1
+done
+```
+
+在 GPU 租约内运行，`CUDA_VISIBLE_DEVICES` 由分配环境设置。实测使用 CUDA 13 兼容库，其他机器遵循其驱动配置。四后端验收需要 `nvcc`、Triton、`iree-compile` 和 `iree-run-module`。`MODEL` 指向本机快照的绝对目录。
+
+```bash
+# 完整 GPU 验收，依次验证四后端、原始执行器、分段回放和融合。
+bash examples/check.sh gpu
+```
+
+完整验收在 `build/gpu-*` 下新建证据目录，最后用 [check_gpu_results.py](../check_gpu_results.py) 核对结果。四个后端任一缺失、发生回退或缺少关键计时样本都会让该检查失败。只需要生成文本或测试单个功能时可分开执行。
+
+```bash
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2
+python examples/qwen35/generate.py "$MODEL" --tune --prompt '请只用一句话回答：中国的首都是哪里？'
+python examples/qwen35/verify.py "$MODEL" --output evidence
+```
+
+省略 `--tune` 直接运行基线。默认 Decode 仍为 eager。`--decode graph` 可复用单步 CUDA Graph，`--decode static` 提供相同缓冲布局的 eager 对照。详见 [Decode 时间线与分段捕获](../../docs/qwen35-decode.md)。
+
+```bash
+python examples/qwen35/generate.py "$MODEL" --decode graph --buckets 64 128
+```
+
+`evidence/model.mlir` 是导入结果，`bound-*.mlir` 是实际绑定结果，`results.json` 含版本、输入与输出 ID、分步误差、实际站点调用、候选拒绝理由和原始时间样本。在已[构建 rsi-opt](../mlir/README.md#构建独立的-rsi-opt) 的主机上可复核所有模块。
+
+```bash
+for f in evidence/*.mlir; do
+  build/native/rsi-opt "$f" --rsi-verify-program -o /dev/null || exit 1
+done
+```
+
+## 计算与实现选择
+
+- [hf_import.py](hf_import.py) 读取 `text_config`、索引和 safetensors header，检查配置、键、形状、源 dtype、共享权重与快照身份。488 个张量中取 320 个文本参数，明确排除 153 个视觉和 15 个 MTP 张量。`embed_tokens.weight` 同时供输出头使用。按 HF 指定的 BF16 加载策略转换包含 `A_log` 和线性注意力 norm 在内的 36 个 FP32 参数。
+- [model_ir.py](model_ir.py) 生成含 24 层的 `@extend`。输入是单个未填充序列、绝对位置、权重和 48 个状态张量，输出是最后一行 logits 和更新后的状态。18 层 Gated DeltaNet 使用 4 列卷积历史和 FP32 递归矩阵。6 层全注意力使用 8 个 Q 头、2 个 KV 头、256 维 head、64 维部分 RoPE、Q/K 归一化与逐头输出门。纯文本的三个 MRoPE 坐标相同。
+- [executor.py](executor.py) 使用 IREE 的 MLIR bindings 分析具名调用、SSA 数据流和形状，绑定阶段把 `func.call`、`arith.addf`、`arith.mulf`、`tensor.concat` 转为固定调用计划。[native.py](native.py) 是 PyTorch 基线。可选 CUDA 和 IREE 适配器仅替换已通过校验的局部调用。`rsi-opt` 复核站点与标准 MLIR 结构。缓存直接用函数式张量传递，原 `rsi.attend_append` 的页租约和提交语义仍属独立实验。`extend(ids, cache)` 返回新缓存，`cache=None` 启动新请求。
+- [Implementation Framework](../mlir/framework.py) 从真实 `rsi.site` 匹配契约、签名、目标和行数。基线执行独立的 gate、up 和 down 投影。`1 ≤ P ≤ 64` 时还能递归分解 MLP，在校准时通过 `@pack_gate_up` 合并权重，运行时一次投影取得 gate 和 up。随后可选整段 `SiLU × up` 适配器或 `SiLU` 与 MLIR `arith.mulf` 两个步骤。SiLU 先舍入 BF16。未校准行数与不匹配的分支使用兼容基线。
+- 每层先用真实归一化输入核对门控与 MLP 输出，要求与基线逐元素一致，再以 CUDA Event 计整段 MLP。预热 3 次，轮换顺序测 9 次并同步，比较中位数。整模另做交替 A/B，路径各预热 2 次、重复 6 次，使用同步前后墙钟。模型调用包含 Python 调度，排除导入、选型、预打包、分词和采样。decode 重用同一个只读前缀，测单步调用。
+
+## H20 验收结果
+
+原 MLP 候选实验使用 Python 3.12.13、PyTorch 2.11.0+cu130、Transformers 5.14.1、IREE 3.15.0，HF eager attention 和 PyTorch Gated DeltaNet。此表仅改变 MLP 绑定，两条路径都使用 eager Decode。固定 chat template，`enable_thinking=False`，两端使用同一组输入 ID、EOS 和 greedy 策略。下表为一次共享设备运行的中位数，单位 ms。
+
+| 输入行数 | 输出 token 数，含 EOS | prefill 基线 / 选型 | 单步 decode 基线 / 选型 |
+|---:|---:|---:|---:|
+| 22 | 3 | 63.679 / 63.675 | 20.164 / 20.258 |
+| 37 | 16 | 63.341 / 63.458 | 20.217 / 20.063 |
+| 80 | 9 | 66.399 / 66.619 | 20.203 / 20.164 |
+
+[固定提示](reference.py)共生成 28 个与 HF 一致的 token。第 0 层线性注意力、第 3 层全注意力、每步 logits 和所有层最终缓存对同路径 HF 的最大绝对误差均为 0。25 次无缓存前缀重算和三次分段 prefill 也分别与对应 HF 调用一致。逐 token 递推用于 decode，prefill 使用 64 行分块三角递推。计算顺序和 BF16 舍入会影响跨路径比较。缓存与全量重算最大绝对差 0.40625，最小 cosine 0.999727，首选 token 全部一致。跨路径回归要求首选 token 一致、最大绝对差 ≤ 0.5、相对 L2 ≤ 0.04、cosine ≥ 0.999。同路径零误差针对上述固定环境和提示。
+
+80 行 prefill 的 24 个调用均按守卫回退。单个 MLP 选型有局部收益，整模结果随样本波动，尚无稳定加速结论。当前范围限固定快照、单卡、单请求、纯文本。尚未验证长上下文、视觉、MTP、分页、批调度和服务吞吐。
