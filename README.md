@@ -40,6 +40,8 @@ uv run --no-project --python 3.12 examples/mlir/demo.py --dump-dir build/evidenc
 
 [RFC 0010 · 连续调度](docs/scheduling.md) 用同一套输入重放等待、准入、延期和按序列提交。
 
+[RFC 0011 · Execution Plan](docs/execution-plan.md) 核对站点绑定、内存寿命、效果依赖与 Graph 轨迹守卫。
+
 ## 1. 总体架构
 
 ```mermaid
