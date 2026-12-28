@@ -35,6 +35,10 @@ if __name__ == "__main__":
     run(plan.replace("@event(%e)", "@event(%d)"), "broken event dependency")
     run(plan.replace("wait.stream", "read.view"), "broken event dependency at complete")
     run(plan.replace("return %f", "return %start"), "broken event dependency")
+    streams = (FIXTURES / "streams.mlir").read_text()
+    run(run(streams))
+    run(streams.replace("%writes, %done)", "%writes, %read)"), "broken stream dependency at stage")
+    run(streams.replace("%scores, %ready)", "%scores, %pending)"), "broken stream dependency at finish")
     pair = (FIXTURES / "stage-pair.mlir").read_text()
     if "rsi.stage_pair" not in run(run(pair)):
         raise AssertionError("staged write was lost")

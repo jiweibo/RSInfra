@@ -1,5 +1,15 @@
 # Qwen3.5-0.8B 文本推理
 
+## 设备完成依赖
+
+[异步依赖](../../docs/streams.md) 用独立的 `engine.streams@1` 对照同步参考。CPU 跑协议，CUDA 在一张已分配的设备上观测两个流的实际读写和等待。按下文准备固定 `MODEL`，从仓库根目录使用新的输出目录。
+
+```bash
+RSI_OPT="$PWD/build/native/rsi-opt" uv run --no-project --python 3.12 examples/qwen35/test_streams.py
+uv run --no-project --python 3.12 examples/qwen35/verify_streams.py "$MODEL" --device cpu --output build/streams-cpu
+python examples/qwen35/verify_streams.py "$MODEL" --device cuda --output build/streams-gpu
+```
+
 ## 多适配器验证
 
 [核心契约](../../docs/core-contracts.md) 与 [Multi-LoRA](../../docs/multi-lora.md) 复用本目录的模型和分页状态。测试适配器从固定种子生成，没有训练过。按下文准备固定 `MODEL` 和 MLIR 21.1.8 的 `rsi-opt`，从仓库根目录执行。每次运行使用新目录。

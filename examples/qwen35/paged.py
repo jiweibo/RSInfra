@@ -205,8 +205,8 @@ class PagedBatch(Batch):
             raise
         return self
 
-    def stage(self, pending):
-        handles = super().stage(pending)
+    def _prepare(self, pending):
+        handles = super()._prepare(pending)
         st = self.store
         for handle in handles:
             view, end, values = self._deltas[handle]
@@ -219,7 +219,6 @@ class PagedBatch(Batch):
             fixed = tuple(None if i in st.kv else t for i, t in enumerate(values))
             self._deltas[handle] = view, end, Image(table, fixed)
             st.events.append(("stage", view.seq, view.length, end, [p.number for p in private]))
-        st.synchronize()
         return handles
 
     def finish(self, view, delta, keep_until):
@@ -236,6 +235,8 @@ class PagedBatch(Batch):
 
     def __exit__(self, *exc):
         super().__exit__(*exc)
+        if self.store._poisoned:
+            return
         for pages in self.private.values():
             self.store._ref(pages, -1)
         self.private.clear()

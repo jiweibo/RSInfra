@@ -14,6 +14,7 @@ from iree.compiler import ir
 from packed_model import Frame, require
 from state_ir import Store, View
 
+STREAMS = "engine.streams@1"
 PROGRAM = Path(__file__).resolve().parents[1] / "mlir" / "engine-step.mlir"
 ROWS = "tensor<?xi32>"
 FRAME = f"tuple<tensor<?xi64>, tensor<?xi64>, {ROWS}, {ROWS}, tensor<?xi64>>"
@@ -32,15 +33,18 @@ def verify_step(module, contract=model_ir.PACKED):
     module.operation.verify()
     table = ir.SymbolTable(module.operation)
     step = table["step"]
+    abi = step.attributes["rsi.contract"].value
+    streams = abi == STREAMS
+    lanes = {}
     require(
         str(step.type) == f"(index, {ROWS}) -> index"
         and len(step.body.blocks) == 1
-        and step.attributes["rsi.contract"].value == "engine.step@1",
+        and abi in ("engine.step@1", STREAMS),
         "invalid step ABI",
     )
     ops = iter(step.entry_block.operations)
 
-    def check(name, args, results):
+    def check(name, args, results, effect=None):
         op = next(ops, None)
         require(
             op is not None
@@ -51,6 +55,18 @@ def verify_step(module, contract=model_ir.PACKED):
             and [str(v.type) for v in op.results] == results,
             f"invalid ticket flow at {name}",
         )
+        device = streams and effect and name != "await"
+        if streams and effect:
+            require(
+                "rsi.effect" in op.attributes and op.attributes["rsi.effect"].value == effect,
+                f"wrong stream effect at {name}",
+            )
+        if device:
+            require("rsi.stream" in op.attributes, "missing stream")
+            lanes[name] = op.attributes["rsi.stream"].value
+            require(lanes[name] in ("s0", "s1"), "unknown stream")
+        elif streams:
+            require("rsi.stream" not in op.attributes, "host operation on device")
         fn = table[name]
         allowed = {"host." + name}
         if name == "finish":
@@ -58,7 +74,7 @@ def verify_step(module, contract=model_ir.PACKED):
         require(
             fn.is_external
             and "rsi.native" in fn.attributes
-            and fn.attributes["rsi.contract"].value == f"engine.{name}@1"
+            and fn.attributes["rsi.contract"].value == f"engine.{name}@{2 if device else 1}"
             and fn.attributes["rsi.impl"].value in allowed,
             f"invalid host import {name}",
         )
@@ -66,24 +82,30 @@ def verify_step(module, contract=model_ir.PACKED):
 
     work, rows = step.arguments
     (frame,) = check("pack", [work, rows], [FRAME])
-    (lease,) = check("acquire", [work, frame], ["index"])
-    scores, writes = check("invoke", [frame, lease], [SCORES, "index"])
+    event = ["index"] if streams else []
+    lease, *read = check("acquire", [work, frame], ["index", *event], "read.view")
+    scores, writes, *done = check(
+        "invoke", [frame, lease, *read], [SCORES, "index", *event], "produce.updates"
+    )
     invoke = table["invoke"].attributes
     require(
         invoke["rsi.entry"].value == "extend" and invoke["rsi.model"].value == contract,
         "incompatible model entry",
     )
-    (ready,) = check("stage", [writes], ["index"])
+    ready, *stored = check("stage", [writes, *done], ["index", *event], "write.private")
+    if streams:
+        (ready,) = check("await", [ready, *stored], ["index"], "wait.host")
     (result,) = check("finish", [work, frame, scores, ready], ["index"])
     ret = next(ops, None)
     require(
         ret is not None and ret.operation.name == "func.return" and list(ret.operands) == [result],
         "expected exactly one resolution",
     )
+    return lanes
 
 
 class Engine:
-    """One compiled step and one immutable model binding. A step is serial and synchronous."""
+    """One compiled step and one immutable model binding. One host step at a time."""
 
     def __init__(self, model, program=None, *, store=None):
         self.model = model
@@ -106,8 +128,13 @@ class Engine:
         }
         with ir.Context():
             module = ir.Module.parse(self.text)
-            verify_step(module, model.contract)
-            self._run = lower(module, "step", adapters)
+            lanes = verify_step(module, model.contract)
+            if lanes:
+                from streams import StreamStep
+
+                self._run = StreamStep(module, self, lanes, adapters)
+            else:
+                self._run = lower(module, "step", adapters)
 
     def _put(self, value):
         ticket = len(self._objects)

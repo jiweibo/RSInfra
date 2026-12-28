@@ -172,9 +172,9 @@ class AdapterStore(PagedStore):
         self._weight(handle)
         return handle
 
-    def _values(self, view):
+    def _check_view(self, view):
+        super()._check_view(view)
         self.adapter(view)
-        return super()._values(view)
 
     def pin(self, view):
         handle = self.adapter(view)

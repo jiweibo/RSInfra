@@ -331,12 +331,53 @@ static LogicalResult verifyEvents(func::FuncOp fn) {
   return success();
 }
 
+// A data ticket and the event covering its device writes have the same MLIR
+// type. Check both SSA lanes up to the single host join, before any lowering.
+static LogicalResult verifyStreams(func::FuncOp fn) {
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 2 ||
+      fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex() ||
+      !fn.getResultTypes()[0].isIndex())
+    return fn.emitError("invalid stream entry");
+  const StringRef names[] = {"pack", "acquire", "invoke", "stage", "await", "finish"};
+  const StringRef effects[] = {"", "read.view", "produce.updates", "write.private", "wait.host", ""};
+  const unsigned counts[] = {1, 2, 3, 2, 1, 1};
+  // Registers 0/1 are the arguments. Each call appends its results.
+  const SmallVector<unsigned> inputs[] = {{0, 1}, {0, 2}, {2, 3, 4}, {6, 7}, {8, 9}, {0, 2, 5, 10}};
+  SmallVector<Value> values(fn.getArguments());
+  auto it = fn.front().begin();
+  for (unsigned i = 0; i < 6; ++i, ++it) {
+    auto call = dyn_cast<func::CallOp>(&*it);
+    if (!call || call.getCallee() != names[i] || tag(call, "rsi.site") != names[i] ||
+        call.getNumOperands() != inputs[i].size() || call.getNumResults() != counts[i] ||
+        tag(call, "rsi.effect") != effects[i])
+      return fn.emitError("invalid stream effect at ") << names[i];
+    auto stream = tag(call, "rsi.stream");
+    bool device = i >= 1 && i <= 3;
+    if (device ? (stream != "s0" && stream != "s1") : call->hasAttr("rsi.stream"))
+      return fn.emitError("invalid stream at ") << names[i];
+    for (auto [operand, slot] : llvm::zip(call.getOperands(), inputs[i]))
+      if (operand != values[slot])
+        return fn.emitError("broken stream dependency at ") << names[i];
+    for (Value v : call.getResults()) {
+      if (i && values.size() != 5 && !v.getType().isIndex())
+        return fn.emitError("invalid stream ticket");
+      values.push_back(v);
+    }
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != values.back())
+    return fn.emitError("expected stream resolution");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
   if ((contract == "qwen35.packed_extend@1" || contract == "qwen35.packed_extend@2") &&
       failed(verifyResources(fn)))
+    return failure();
+  if (contract == "engine.streams@1" && failed(verifyStreams(fn)))
     return failure();
   if (contract == "plan.step@1" && failed(verifyEvents(fn)))
     return failure();
