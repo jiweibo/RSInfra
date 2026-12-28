@@ -36,6 +36,8 @@ uv run --no-project --python 3.12 examples/mlir/demo.py --dump-dir build/evidenc
 
 演示从 decoder 的 `mlp.gate_mul` 站点出发，在 IREE CPU 上比较整算子、递归分解和 MLIR Transform 分块。先对照 NumPy 参考，再以同条件实测中位数选型。带状态的 `rsi.attend_append` 由[独立构建的 rsi-opt](examples/mlir/README.md#构建独立的-rsi-opt) 做静态验证。
 
+[RFC 0009 · 存储与 Lowering](docs/storage.md) 将已提交快照映射到物理页，包含跨页验证与读写协议。
+
 ## 1. 总体架构
 
 ```mermaid

@@ -83,9 +83,10 @@ def verify_step(module):
 class Engine:
     """One compiled step and one immutable model binding. A step is serial and synchronous."""
 
-    def __init__(self, model, program=None):
+    def __init__(self, model, program=None, *, store=None):
         self.model = model
-        self.store = Store(model)
+        self.store = Store(model) if store is None else store
+        require(self.store.model is model, "foreign store binding")
         self.history = []
         self._scope = None
         self.text = PROGRAM.read_text() if program is None else program

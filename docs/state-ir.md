@@ -2,6 +2,8 @@
 
 **规范草案，有同步原型**　[Issue #5](https://github.com/jiweibo/RSInfra/issues/5) · [Engine IR](engine-ir.md) · [RFC 0006](model-ir.md) · [RFC 0005 的真实反例](model-state-engine-ir.md) · [运行时契约](ir-runtime.md)
 
+[RFC 0009](storage.md) 给出保持本契约的分页存储和连续存储差分。
+
 ## 1. 一次写入必须证明什么
 
 Model IR 给出下一批张量。仅有形状无法说明这些值属于谁、是否已完成、能否作为下次调用的历史。State IR 把权限附在模型的存储边界，保留可独立执行的函数式计算。v1 只规定线性前缀、单个宿主所有者和单个设备流。每条序列最多一个未决写者。分页、跨进程持久化、并行事务、无拷贝更新和分布式一致性不在此版本内。
