@@ -28,6 +28,9 @@ if __name__ == "__main__":
     valid = (FIXTURES / "attend-append.mlir").read_text()
     if "rsi.attend_append" not in run(run(valid)):
         raise AssertionError("expected the effectful op to survive round-trip and CSE")
+    run((FIXTURES / "packed-extend.mlir").read_text())
+    run(valid.replace("%view, %lease)", "%view, %view)"), "expects different type")
+    run(valid.replace("return %ctx, %pending", "return %ctx, %lease"), "expects different type")
     run(valid.replace('lease<"g0">', 'lease<"g1">'), "shared non-empty KV group")
     run(valid.replace('"causal"', '"full"'), "only causal attention")
     run(valid.replace("4x128xbf16", "3x128xbf16"), "invalid GQA")

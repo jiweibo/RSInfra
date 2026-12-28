@@ -2,7 +2,7 @@
 
 **架构提案 · Draft**　这里把 RSI（Recursive Self-Improvement）理解为：引擎在服务期间持续积累证据，Agent 据此改进推理实现和搜索策略。仓库包含最小 RSI Dialect、候选选型原型和已在单张 H20 上跑通的 [Qwen3.5-0.8B 文本执行器](examples/qwen35/README.md)。完整推理服务仍在设计中。
 
-**当前设计入口**　[RFC 0003 · MLIR 模型编译器](docs/mlir-model-compiler.md) 说明 Model First 架构。[RFC 0004 · Qwen3.5 的多后端实现与回退](docs/qwen35-implementations.md) 对照 H20 的实测数据，说明哪些计算由 MLIR 描述、哪些操作由运行时负责，以及候选何时可以替换基线。
+**当前设计入口**　[RFC 0005 · Model IR 与 State IR](docs/model-state-engine-ir.md) 从一次 `@extend` 推导状态的读写和提交规则，用混合批示例与真实权重反例说明未来 Engine IR 如何接入。[RFC 0003 · MLIR 模型编译器](docs/mlir-model-compiler.md) 说明 Model First 架构。[RFC 0004 · Qwen3.5 的多后端实现与回退](docs/qwen35-implementations.md) 对照 H20 的实测数据，说明哪些计算由 MLIR 描述、哪些操作由运行时负责，以及候选何时可以替换基线。
 
 从仓库根目录运行 `bash examples/check.sh cpu` 可在无需模型权重的情况下验证编译边界、绑定和回退。要复现 GPU 验收，先按[环境与快照说明](examples/qwen35/README.md#复现)设置 `MODEL`，在已分配的一张 GPU 上执行 `bash examples/check.sh gpu`。
 

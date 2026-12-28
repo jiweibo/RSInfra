@@ -14,6 +14,7 @@
 | [split-silu.mlir](split-silu.mlir) 和 [gate-parts.mlir](gate-parts.mlir) | 将同一契约分解为 `silu_f32` 与 `mul_up` 两个可继续选择的子调用，最后才舍入 BF16。 |
 | [demo.py](demo.py) 和 [test_framework.py](test_framework.py) | IREE CPU 正确性与计时实验、确定性选型单测、反例和动态行数回归。 |
 | [attend-append.mlir](attend-append.mlir) | 带状态的正式方言样例，由 `rsi-opt` 验证，不参与算子计时。 |
+| [packed-extend.mlir](packed-extend.mlir) 和 [test_packed_extend.py](test_packed_extend.py) | [RFC 0005](../../docs/model-state-engine-ir.md) 的打包接口样例。检查状态与权重接线，在 IREE CPU 运行 `@select`，另用单线程模型检查提交和丢弃。`@layers` 与 `@head` 只有声明。 |
 
 ## 先跑原有检查
 
@@ -41,6 +42,7 @@ Python 脚本通过 `uv` 固定 IREE compiler/runtime 3.15.0，在仓库根目�
 
 ```bash
 uv run --no-project --python 3.12 examples/mlir/test_framework.py
+uv run --no-project --python 3.12 examples/mlir/test_packed_extend.py
 uv run --no-project --python 3.12 examples/mlir/demo.py --dump-dir build/evidence
 ```
 

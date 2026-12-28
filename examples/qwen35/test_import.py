@@ -114,6 +114,24 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(str(entry.type.results[2]), "tensor<1x16x128x128xf32>")
             self.assertEqual(str(entry.type.results[7]), "tensor<1x2x?x256xbf16>")
 
+    def test_layer_state_slots_and_return_order(self):
+        with ir.Context():
+            module = ir.Module.parse(model_ir.program(self.c))
+            entry = ir.SymbolTable(module.operation)["extend"]
+            calls = {op.attributes["rsi.site"].value: op for op in model_ir.find_ops(entry, "func.call")}
+            outputs = list(entry.entry_block.operations)[-1].operands
+            first_state = 2 + len(specs(self.c))
+            for i, kind in enumerate(self.c.layer_types):
+                mixer = calls[f"decoder.layers[{i}].{kind}"]
+                roles = ("k", "v") if kind == "full_attention" else ("conv", "recurrent")
+                for j, role in enumerate(roles):
+                    slot = 2 * i + j
+                    arg = first_state + slot
+                    with self.subTest(layer=i, role=role):
+                        self.assertEqual(entry.arg_attrs[arg]["rsi.state"].value, f"layer{i}.{role}")
+                        self.assertEqual(entry.arguments[arg], mixer.operands[1 + j])
+                        self.assertEqual(outputs[1 + slot], mixer.results[1 + j])
+
     def test_cuda_registry_recurses_and_guards(self):
         text = model_ir.program(self.c)
         with ir.Context(), ir.Location.unknown():

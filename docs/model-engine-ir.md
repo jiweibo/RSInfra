@@ -2,7 +2,7 @@
 
 **Draft，设计提案。** [总览](../README.md) · [基础契约](ir-runtime.md) · [混合批次样例](../examples/mixed-step.json)
 
-本文定义未来 Engine IR 需要表达的行为。当前先做 [RFC 0003 · MLIR 模型编译器](mlir-model-compiler.md)，只把这里的状态、输入输出和混合批次作为边界测试。下文伪 IR 是语义说明，不是另起一套语法或要求先实现调度器。
+本文定义未来 Engine IR 需要表达的行为。当前先做 [RFC 0003 · MLIR 模型编译器](mlir-model-compiler.md) 和 [RFC 0005 · Model IR 与 State IR](model-state-engine-ir.md)，用混合批次、取消和部分接受检查调用边界。下文伪 IR 是语义说明，不是另起一套语法或要求先实现调度器。
 
 不要把整个引擎表示成一张不断长大的算子 DAG。**模型是带显式状态输入输出的增量函数；引擎是由到达、完成、取消等事件驱动的状态机；一次提交给设备的工作才是有限 DAG。** 三者的生命周期分别是模型版本、服务进程、一次在途任务。
 
