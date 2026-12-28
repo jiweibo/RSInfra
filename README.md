@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+[RFC 0023 · 分布式执行](docs/distributed-execution.md) 用[一套 MLIR 计划](examples/mlir/distributed.mlir)表达 TP、PP、EP、CP 的切分、通信和完成条件。[CPU 双进程对照](examples/models/verify_distributed.py)覆盖真实 Pythia 层和完整两段模型，以及合成专家路由和因果注意力。PP 在两段都完成后一次发布 12 个 KV 槽。尚未验证多设备执行。
+
 [RFC 0022 · 特性组合验收](docs/feature-matrix.md) 跟踪同一个 red 请求从三种有效权重的混合批，经前缀分支、分页和部分接受，到另一进程恢复并续跑。[组合规则](examples/mlir/composition.mlir) 与[双进程程序](examples/qwen35/verify_matrix.py)分别检查可见状态、许可和设备条件。CPU 执行了静态计算与 eager，联合 CUDA Graph 提交待验。
 
 [RFC 0021 · 跨模型导入](docs/model-families.md) 让真实 Pythia 与 Qwen3.5 共用打包帧、状态和提交协议。[小型 MoE](examples/mlir/moe.mlir) 单独验证动态路由、空专家和归并。[复验入口](examples/models/verify_models.py) 逐请求对照 Transformers 和标量参考。
