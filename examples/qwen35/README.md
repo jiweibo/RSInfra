@@ -10,6 +10,8 @@
 
 [本机 RSI Agent](../../docs/qwen35-rsi.md) 从融合实验观测生成受限 Transform 配方，按严格数值和配对计时决定是否保留新绑定。运行 `uv run --no-project --python 3.12 examples/qwen35/rsi_agent.py "$MODEL" --output build/rsi/new-run`，每轮使用新目录。
 
+[RFC 0005](../../docs/model-state-engine-ir.md) 用 [check_prefix.py](check_prefix.py) 验证单序列试算 4 行后只接受前 2 行的状态恢复。它对比从原快照重放和仅裁剪 KV 两种结果，分别检查 48 个状态及下一步 logits。该实验独立于 GPU 性能验收。
+
 ## 复现
 
 在仓库根目录执行。使用已分配的一张 GPU。脚本要求只暴露这一张卡，至少剩余 10 GiB，PyTorch allocator 上限设为该卡容量的 8%。该限制按 H20 设置。小显存设备需另行评估。
@@ -56,6 +58,7 @@ bash examples/check.sh gpu
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2
 python examples/qwen35/generate.py "$MODEL" --tune --prompt '请只用一句话回答：中国的首都是哪里？'
 python examples/qwen35/verify.py "$MODEL" --output evidence
+python examples/qwen35/check_prefix.py "$MODEL" --device cuda
 ```
 
 省略 `--tune` 直接运行基线。默认 Decode 仍为 eager。`--decode graph` 可复用单步 CUDA Graph，`--decode static` 提供相同缓冲布局的 eager 对照。详见 [Decode 时间线与分段捕获](../../docs/qwen35-decode.md)。

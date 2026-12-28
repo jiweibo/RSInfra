@@ -54,6 +54,8 @@ Python 负责 HF 解析、通过 MLIR bindings 构图、发起编译和实验。
 
 ### 2.2 提前固定模型与引擎的边界
 
+[RFC 0005 · Model IR 与 State IR](model-state-engine-ir.md) 将以下逻辑签名细化为 Qwen3.5 的 48 个状态槽和按序列提交的执行协议，附可检查的分段与读出样例。
+
 | 量 | 逻辑含义及约束 |
 |---|---|
 | `T, B, R` | 有效 token 行数、序列数、需要预测的行数；允许 `R=0`，例如中间 prefill 分块 |
