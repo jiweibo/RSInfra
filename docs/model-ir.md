@@ -1,6 +1,6 @@
 # RFC 0006 · Model IR v1 与 Qwen3.5 文本导入
 
-**规范草案，有可执行实现**　[Issue #5](https://github.com/jiweibo/RSInfra/issues/5) · [State IR](state-ir.md) · [一步协议](model-state-engine-ir.md) · [编译与实现绑定](mlir-model-compiler.md) · [HF 导入契约](hf-import.md)
+**规范草案，有可执行实现**　[Issue #5](https://github.com/jiweibo/RSInfra/issues/5) · [Engine IR](engine-ir.md) · [State IR](state-ir.md) · [一步协议](model-state-engine-ir.md) · [编译与实现绑定](mlir-model-compiler.md) · [HF 导入契约](hf-import.md)
 
 ## 1. 目标和范围
 

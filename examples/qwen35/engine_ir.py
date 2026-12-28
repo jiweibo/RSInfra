@@ -1,0 +1,200 @@
+"""RFC 0008. Verify and lower a host MLIR step with invocation-local resource tickets."""
+
+import hashlib
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from itertools import pairwise
+from pathlib import Path
+
+import model_ir
+import torch
+from executor import lower
+from iree.compiler import ir
+from packed_model import Frame, require
+from state_ir import Store, View
+
+PROGRAM = Path(__file__).resolve().parents[1] / "mlir" / "engine-step.mlir"
+ROWS = "tensor<?xi32>"
+FRAME = f"tuple<tensor<?xi64>, tensor<?xi64>, {ROWS}, {ROWS}, tensor<?xi64>>"
+SCORES = "tensor<?x?xbf16>"
+
+
+@dataclass(frozen=True)
+class Work:
+    view: View
+    tokens: tuple[int, ...]
+
+
+def verify_step(module):
+    """Restrict tickets to their intended consumers before resolving any host imports."""
+    module.operation.verify()
+    table = ir.SymbolTable(module.operation)
+    step = table["step"]
+    require(
+        str(step.type) == f"(index, {ROWS}) -> index"
+        and len(step.body.blocks) == 1
+        and step.attributes["rsi.contract"].value == "engine.step@1",
+        "invalid step ABI",
+    )
+    ops = iter(step.entry_block.operations)
+
+    def check(name, args, results):
+        op = next(ops, None)
+        require(
+            op is not None
+            and op.operation.name == "func.call"
+            and op.attributes["callee"].value == name
+            and op.attributes["rsi.site"].value == name
+            and list(op.operands) == args
+            and [str(v.type) for v in op.results] == results,
+            f"invalid ticket flow at {name}",
+        )
+        fn = table[name]
+        allowed = {"host." + name}
+        if name == "finish":
+            allowed.add("host.discard")
+        require(
+            fn.is_external
+            and "rsi.native" in fn.attributes
+            and fn.attributes["rsi.contract"].value == f"engine.{name}@1"
+            and fn.attributes["rsi.impl"].value in allowed,
+            f"invalid host import {name}",
+        )
+        return list(op.results)
+
+    work, rows = step.arguments
+    (frame,) = check("pack", [work, rows], [FRAME])
+    (lease,) = check("acquire", [work, frame], ["index"])
+    scores, writes = check("invoke", [frame, lease], [SCORES, "index"])
+    invoke = table["invoke"].attributes
+    require(
+        invoke["rsi.entry"].value == "extend" and invoke["rsi.model"].value == model_ir.PACKED,
+        "incompatible model entry",
+    )
+    (ready,) = check("stage", [writes], ["index"])
+    (result,) = check("finish", [work, frame, scores, ready], ["index"])
+    ret = next(ops, None)
+    require(
+        ret is not None and ret.operation.name == "func.return" and list(ret.operands) == [result],
+        "expected exactly one resolution",
+    )
+
+
+class Engine:
+    """One compiled step and one immutable model binding. A step is serial and synchronous."""
+
+    def __init__(self, model, program=None):
+        self.model = model
+        self.store = Store(model)
+        self.history = []
+        self._scope = None
+        self.text = PROGRAM.read_text() if program is None else program
+        self.digest = hashlib.sha256(self.text.encode()).hexdigest()
+        adapters = {
+            "host.pack": self._pack,
+            "host.acquire": self._acquire,
+            "host.invoke": self._invoke,
+            "host.stage": self._stage,
+            "host.finish": self._finish,
+            "host.discard": self._discard,
+        }
+        with ir.Context():
+            module = ir.Module.parse(self.text)
+            verify_step(module)
+            self._run = lower(module, "step", adapters)
+
+    def _put(self, value):
+        ticket = len(self._objects)
+        self._objects.append(value)
+        return ticket
+
+    def _pack(self, work, rows):
+        items = self._objects[work]
+        frame = Frame.pack([item.tokens for item in items], [item.view.length for item in items], rows)
+        frame.validate(self.model.c)
+        self._record["frame"] = asdict(frame)
+        return frame
+
+    def _acquire(self, work, frame):
+        views = [item.view for item in self._objects[work]]
+        return self._put(self._scope.enter_context(self.store.acquire(views, frame)))
+
+    def _invoke(self, frame, lease):
+        batch = self._objects[lease]
+        require(batch.frame is frame, "wrong frame for lease")
+
+        def trace(site, inputs, result):
+            value = result[0] if isinstance(result, tuple) else result
+            self._record["sites"].append((site, tuple(inputs[0].shape), tuple(value.shape)))
+
+        scores, pending = batch.extend(trace=trace)
+        return scores, self._put((batch, pending))
+
+    def _stage(self, writes):
+        batch, pending = self._objects[writes]
+        self._record["updates"] = [tuple(t.shape) for t in pending]
+        return self._put((batch, batch.stage(pending)))
+
+    def _discard(self, work, frame, scores, ready):
+        return self._finish(work, frame, scores, ready, discard=True)
+
+    def _finish(self, work, frame, scores, ready, *, discard=False):
+        batch, deltas = self._objects[ready]
+        items = self._objects[work]
+        choices = []
+        for item, (l, r) in zip(items, pairwise(frame.segments), strict=True):
+            rows = [i for i, row in enumerate(frame.readouts) if l <= row < r]
+            selected = scores[rows]
+            end = item.view.length + r - l
+            keep = None if discard else end
+            if not discard and self._decide is not None:
+                keep = self._decide(item, selected)
+            require(
+                keep is None or type(keep) is int and keep == end,
+                "missing exact prefix, discard and replay",
+            )
+            choices.append((item.view, keep, selected))
+        # Check every decision and finish routing before exposing any state.
+        for view, keep, _ in choices:
+            if keep is not None:
+                require(self.store.view(view.seq) is view, "stale decision")
+        self.store.synchronize()
+        outputs = {}
+        for (view, keep, selected), delta in zip(choices, deltas, strict=True):
+            updated = batch.finish(view, delta, keep)
+            self._record["published"][view.seq] = asdict(updated) if updated else None
+            if updated:
+                outputs[view.seq] = selected
+        return self._put(outputs)
+
+    @torch.inference_mode()
+    def step(self, work, readouts, *, decide=None):
+        """Return logits per published sequence in its readout order. None from decide means discard."""
+        require(self._scope is None, "reentrant step")
+        items = tuple(work)
+        require(items and all(type(x.tokens) is tuple and x.tokens for x in items), "empty work")
+        first = self.model.calls
+        self._record = {
+            "model": self.model.digest,
+            "engine": self.digest,
+            "views": [asdict(x.view) for x in items],
+            "sites": [],
+            "published": {},
+            "ops": [],
+        }
+        self.history.append(self._record)
+        self._objects = []
+        self._decide = decide
+        try:
+            with ExitStack() as scope:
+                self._scope = scope
+                result = self._run(
+                    self._put(items),
+                    tuple(readouts),
+                    trace=lambda name, args, out: self._record["ops"].append(name),
+                )
+                return self._objects[result]
+        finally:
+            self._record["calls"] = self.model.calls - first
+            self._objects.clear()
+            self._scope = self._decide = None
