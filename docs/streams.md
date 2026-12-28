@@ -1,5 +1,7 @@
 # RFC 0017 · 从 SSA 数据流到设备完成与回收
 
+[RFC 0018](transfer.md) 在源端完成后导出逻辑状态，在目标端重新分配和确认设备写入。事件与流只在各自执行者内有效。
+
 **第二组 P0，可选入口 `engine.streams@1`**　[总计划 #13](https://github.com/jiweibo/RSInfra/issues/13) · [核心契约](core-contracts.md) · [动态参数](multi-lora.md) · [Plan](execution-plan.md) · [状态](state-ir.md)
 
 ## 1. 何时才可以交付下一步

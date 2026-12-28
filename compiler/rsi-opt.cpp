@@ -370,12 +370,51 @@ static LogicalResult verifyStreams(func::FuncOp fn) {
   return success();
 }
 
+// There is no SSA edge between processes. Each local index names a message
+// whose bytes, generation and grant are independently checked by the recipient.
+static LogicalResult verifyTransfer(func::FuncOp fn) {
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 ||
+      fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex() ||
+      !fn.getResultTypes()[0].isIndex() || tag(fn, "rsi.wire") != "qwen35.logical@1")
+    return fn.emitError("invalid transfer entry");
+  auto layout = [&](StringRef width, StringRef banks) {
+    auto rows = fn->getAttrOfType<IntegerAttr>(width);
+    auto order = tag(fn, banks);
+    return rows && rows.getType().isInteger(64) && rows.getInt() >= 1 &&
+           rows.getInt() <= 64 && (order == "kv" || order == "vk");
+  };
+  if (!layout("rsi.prefill_rows", "rsi.prefill_order") ||
+      !layout("rsi.decode_rows", "rsi.decode_order"))
+    return fn.emitError("invalid transfer layout");
+  const StringRef sites[] = {"freeze", "prepare", "grant", "install", "retire"};
+  const StringRef effects[] = {"freeze.writer", "write.private", "cede.writer",
+                               "publish.snapshot", "release.source"};
+  Value message = fn.getArgument(0);
+  auto it = fn.front().begin();
+  for (unsigned i = 0; i < 5; ++i, ++it) {
+    auto call = dyn_cast<func::CallOp>(&*it);
+    if (!call || call.getCallee() != sites[i] || call.getNumOperands() != 1 ||
+        call.getNumResults() != 1 || call.getOperand(0) != message ||
+        !message.hasOneUse() || !call.getResult(0).getType().isIndex() ||
+        tag(call, "rsi.site") != sites[i] || tag(call, "rsi.effect") != effects[i] ||
+        tag(call, "rsi.placement") != (i % 2 ? "decode" : "prefill"))
+      return fn.emitError("invalid transfer dependency at ") << sites[i];
+    message = call.getResult(0);
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != message || !message.hasOneUse())
+    return fn.emitError("expected transfer receipt");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
   if ((contract == "qwen35.packed_extend@1" || contract == "qwen35.packed_extend@2") &&
       failed(verifyResources(fn)))
+    return failure();
+  if (contract == "state.transfer@1" && failed(verifyTransfer(fn)))
     return failure();
   if (contract == "engine.streams@1" && failed(verifyStreams(fn)))
     return failure();

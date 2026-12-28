@@ -1,5 +1,17 @@
 # Qwen3.5-0.8B 文本推理
 
+## 两进程交接
+
+[Placement 与状态交接](../../docs/transfer.md) 使用同机 `spawn`，每个进程独立加载固定权重、建立参数表和分页池。按下文准备 `MODEL` 后在仓库根目录运行。需为两个模型副本和临时快照预留内存。CUDA 模式只暴露一张获分配的 GPU。
+
+```bash
+RSI_OPT="$PWD/build/native/rsi-opt" uv run --no-project --python 3.12 examples/qwen35/test_transfer.py
+uv run --no-project --python 3.12 examples/qwen35/verify_transfer.py "$MODEL" --device cpu --output build/pd-cpu
+python examples/qwen35/verify_transfer.py "$MODEL" --device cuda --output build/pd-gpu
+```
+
+`transfer.mlir` 和 `transfer.json` 记录实际计划与对照结果。状态包只通过内存管道传输。使用新的输出目录。
+
 ## 设备完成依赖
 
 [异步依赖](../../docs/streams.md) 用独立的 `engine.streams@1` 对照同步参考。CPU 跑协议，CUDA 在一张已分配的设备上观测两个流的实际读写和等待。按下文准备固定 `MODEL`，从仓库根目录使用新的输出目录。

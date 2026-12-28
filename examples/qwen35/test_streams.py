@@ -96,7 +96,7 @@ class StreamTests(unittest.TestCase):
     def test_unconfirmed_delta(self):
         frame = Frame.pack(((4,),), (0,), (0,))
         with self.db.acquire([self.a], frame) as batch:
-            scores, writes = batch.extend()
+            _, writes = batch.extend()
             (pending,) = batch._prepare(writes)
             with self.assertRaisesRegex(ValueError, "unconfirmed"):
                 batch.finish(self.a, pending, 1)
