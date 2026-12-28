@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+[RFC 0020 · CUDA Graph Lowering](docs/cuda-plan.md) 让[设备计划](examples/mlir/cuda-plan.mlir)编排 packed 单行准备、分段回放和完成事件。[验证入口](examples/qwen35/verify_cuda_plan.py)分别检查静态张量、实际提交和发射前回退。CPU 已验证，单卡新计划的实测待确认。
+
 [RFC 0019 · 通用推测执行](docs/speculation.md) 通过[轮次 MLIR](examples/mlir/speculate.mlir)编排独立 Draft 与 Target，分别检查 greedy 分支、概率修正和尾项消费。
 
 [RFC 0018 · Placement 与状态交接](docs/transfer.md) 用[可执行交接计划](examples/mlir/transfer.mlir)在[两个独立进程](examples/qwen35/verify_transfer.py)间迁移 48 槽、分段历史和待交付的首个 token。对照本地续跑，验证布局转换、取消和确认丢失。

@@ -436,12 +436,57 @@ static LogicalResult verifyRound(func::FuncOp fn) {
   return success();
 }
 
+// One linear host ticket crosses all device submissions and the final event fence.
+static LogicalResult verifyGraph(func::FuncOp fn, bool prepare) {
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 ||
+      fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex() ||
+      !fn.getResultTypes()[0].isIndex() || fn.getName() != (prepare ? "prepare" : "submit"))
+    return fn.emitError("invalid graph entry");
+  if (prepare) {
+    auto bounded = [&](StringRef key, int64_t upper) {
+      auto value = fn->getAttrOfType<IntegerAttr>(key);
+      return value && value.getType().isInteger(64) && value.getInt() >= 1 && value.getInt() <= upper;
+    };
+    auto order = tag(fn, "rsi.bank_order");
+    if (!bounded("rsi.capacity", 64) || !bounded("rsi.warmup", 16) ||
+        !bounded("rsi.page_rows", 64) || (order != "kv" && order != "vk"))
+      return fn.emitError("invalid graph layout or warmup");
+  }
+  const StringRef setup[] = {"allocate", "warm", "capture", "seal"};
+  const StringRef submit[] = {"update", "segment.0", "context.3", "segment.1", "context.7",
+                              "segment.2", "context.11", "segment.3", "context.15", "segment.4",
+                              "context.19", "segment.5", "context.23", "segment.6", "record", "wait"};
+  Value token = fn.getArgument(0);
+  auto it = fn.front().begin();
+  for (auto site : prepare ? ArrayRef<StringRef>(setup) : ArrayRef<StringRef>(submit)) {
+    auto call = dyn_cast<func::CallOp>(&*it++);
+    auto name = site.split('.').first;
+    if (!call || call.getCallee() != name || call.getNumOperands() != 1 ||
+        call.getNumResults() != 1 || call.getOperand(0) != token || !token.hasOneUse() ||
+        !call.getResult(0).getType().isIndex() || tag(call, "rsi.site") != site)
+      return fn.emitError("broken graph dependency at ") << site;
+    auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+    if (!decl || !decl.isExternal() || !decl->hasAttr("rsi.native") ||
+        tag(decl, "rsi.impl") != ("cuda." + name).str() ||
+        tag(decl, "rsi.contract") != ("graph." + name + "@1").str())
+      return fn.emitError("invalid graph import at ") << site;
+    token = call.getResult(0);
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != token || !token.hasOneUse())
+    return fn.emitError("missing graph fence");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
   if ((contract == "qwen35.packed_extend@1" || contract == "qwen35.packed_extend@2") &&
       failed(verifyResources(fn)))
+    return failure();
+  if ((contract == "graph.prepare@1" || contract == "graph.submit@1") &&
+      failed(verifyGraph(fn, contract == "graph.prepare@1")))
     return failure();
   if (contract == "spec.round@1" && failed(verifyRound(fn)))
     return failure();
