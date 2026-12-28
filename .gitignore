@@ -1,0 +1,16 @@
+/build/
+/artifacts/
+/evidence/
+/.venv/
+/.runrelay*.json
+/runrelay.json
+/.env
+__pycache__/
+*.safetensors
+*.vmfb
+*.cubin
+*.nsys-rep
+*.ncu-rep
+*.ncu-repz
+/timeline-eager-*/
+/timeline-graph-*/

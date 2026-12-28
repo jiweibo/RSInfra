@@ -1,0 +1,32 @@
+{
+  "format": "rsinfra.candidate.example.v1",
+  "base_plan": "example/qwen2.5-7b-tp1-bf16/model-baseline",
+  "replace": {
+    "region": "decoder.layers[*].mlp.gate_mul",
+    "contract": "nn.silu_mul@1",
+    "requires": {
+      "input": {"dtype": "bf16", "shape": ["P", 37888], "layout": "contiguous_gate_then_up"},
+      "output": {"dtype": "bf16", "shape": ["P", 18944], "alias": "fresh"},
+      "numeric_profile": "fp32_silu_fp32_mul_round_output_bf16",
+      "effects": [],
+      "tp_size": 1
+    },
+    "cases": [
+      {
+        "when": {"physical_rows_in": [1, 2, 4, 8, 16]},
+        "use": "candidate/silu_mul_small_rows@1"
+      },
+      {"otherwise": "base/original_silu_mul@1"}
+    ]
+  },
+  "implementation": {
+    "id": "candidate/silu_mul_small_rows@1",
+    "kind": "mlir",
+    "target": "llvm-cpu",
+    "source_ref": "mlir/silu-mul.mlir",
+    "symbol": "silu_mul",
+    "transform_ref": "mlir/tile-silu.mlir",
+    "transform_entry": "__transform_main",
+    "implements": "nn.silu_mul@1"
+  }
+}
