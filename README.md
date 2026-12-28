@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+[RFC 0019 · 通用推测执行](docs/speculation.md) 通过[轮次 MLIR](examples/mlir/speculate.mlir)编排独立 Draft 与 Target，分别检查 greedy 分支、概率修正和尾项消费。
+
 [RFC 0018 · Placement 与状态交接](docs/transfer.md) 用[可执行交接计划](examples/mlir/transfer.mlir)在[两个独立进程](examples/qwen35/verify_transfer.py)间迁移 48 槽、分段历史和待交付的首个 token。对照本地续跑，验证布局转换、取消和确认丢失。
 
 [RFC 0017 · 异步依赖与资源回收](docs/streams.md) 将[显式完成事件](examples/mlir/streams.mlir)绑定到真实页读写、模型调用和宿主发布。同步入口继续可用。

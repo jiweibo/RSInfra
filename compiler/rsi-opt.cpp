@@ -407,12 +407,43 @@ static LogicalResult verifyTransfer(func::FuncOp fn) {
   return success();
 }
 
+// Draft/Target and branch/readout are same-typed tickets with distinct owners.
+static LogicalResult verifyRound(func::FuncOp fn) {
+  auto depth = fn->getAttrOfType<IntegerAttr>("rsi.max_depth");
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 2 ||
+      fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex() ||
+      !fn.getArgument(1).getType().isIndex() || !fn.getResultTypes()[0].isIndex() ||
+      tag(fn, "rsi.mask") != "ancestors+self" || !depth ||
+      !depth.getType().isInteger(64) || depth.getInt() < 1 || depth.getInt() > 4)
+    return fn.emitError("invalid speculation entry");
+  const StringRef sites[] = {"propose", "score", "choose", "publish"};
+  const StringRef effects[] = {"draft.private", "target.branch", "verify.prefix", "target.commit"};
+  const unsigned edges[][2] = {{0, 0}, {1, 2}, {2, 3}, {1, 4}};
+  SmallVector<Value> values{fn.getArgument(0), fn.getArgument(1)};
+  auto it = fn.front().begin();
+  for (unsigned i = 0; i < 4; ++i, ++it) {
+    auto call = dyn_cast<func::CallOp>(&*it);
+    if (!call || call.getCallee() != sites[i] || call.getNumOperands() != (i ? 2u : 1u) ||
+        call.getNumResults() != 1 || !call.getResult(0).getType().isIndex() ||
+        tag(call, "rsi.site") != sites[i] || tag(call, "rsi.effect") != effects[i] ||
+        call.getOperand(0) != values[edges[i][0]] || (i && call.getOperand(1) != values[edges[i][1]]))
+      return fn.emitError("broken round dependency at ") << sites[i];
+    values.push_back(call.getResult(0));
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != values.back())
+    return fn.emitError("expected round receipt");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
   if ((contract == "qwen35.packed_extend@1" || contract == "qwen35.packed_extend@2") &&
       failed(verifyResources(fn)))
+    return failure();
+  if (contract == "spec.round@1" && failed(verifyRound(fn)))
     return failure();
   if (contract == "state.transfer@1" && failed(verifyTransfer(fn)))
     return failure();
