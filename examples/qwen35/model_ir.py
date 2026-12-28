@@ -25,12 +25,39 @@ def tensor(*shape, dtype="bf16"):
     return f"tensor<{'x'.join(map(str, shape))}x{dtype}>"
 
 
-def state_types(c, kind):
+PACKED = "qwen35.packed_extend@1"
+FRAME = ("tokens", "positions", "segments", "readouts", "past_splits")
+
+
+def packed_config(c):
+    """Non-shape constants used by the text adapters. Other semantics belong to the versioned contract."""
+    return ir.DictAttr.get(
+        {
+            "context": ir.IntegerAttr.get(ir.IntegerType.get_signless(64), c.max_position_embeddings),
+            "epsilon": ir.FloatAttr.get(ir.F64Type.get(), c.rms_norm_eps),
+            "theta": ir.FloatAttr.get(ir.F64Type.get(), c.rope_parameters["rope_theta"]),
+        }
+    )
+
+
+def roles(kind):
+    return ("k", "v") if kind == "full_attention" else ("conv", "recurrent")
+
+
+def state_types(c, kind, packed=False):
+    batch = "?" if packed else 1
     if kind == "full_attention":
-        return (tensor(1, c.num_key_value_heads, "?", c.head_dim),) * 2
+        kv = (
+            ("?", c.num_key_value_heads, c.head_dim)
+            if packed
+            else (1, c.num_key_value_heads, "?", c.head_dim)
+        )
+        return (tensor(*kv),) * 2
     return (
-        tensor(1, c.conv_width, c.linear_conv_kernel_dim),
-        tensor(1, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim, dtype="f32"),
+        tensor(batch, c.conv_width, c.linear_conv_kernel_dim),
+        tensor(
+            batch, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim, dtype="f32"
+        ),
     )
 
 
@@ -47,8 +74,8 @@ def signatures(c):
     }
 
 
-def program(c):
-    """One unrolled @extend with explicit state SSA, weight slots, and unbound MLP sites."""
+def program(c, *, packed=False):
+    """One layer builder for the legacy single request and packed tensor ABIs."""
     weights = specs(c)
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.create()
@@ -56,28 +83,41 @@ def program(c):
         def ty(*shape, dtype="bf16"):
             return ir.Type.parse(tensor(*shape, dtype=dtype))
 
-        hidden = ty(1, "?", c.hidden_size)
+        hidden = ty("?", c.hidden_size) if packed else ty(1, "?", c.hidden_size)
         trig = ty("?", c.rotary_dim)
-        ids, pos = ty(1, "?", dtype="i64"), ty("?", dtype="i64")
-        states = [ir.Type.parse(t) for kind in c.layer_types for t in state_types(c, kind)]
+        i64, i32 = ty("?", dtype="i64"), ty("?", dtype="i32")
+        frame = [i64, i64, i32, i32, i64] if packed else [ty(1, "?", dtype="i64"), i64]
+        states = [ir.Type.parse(t) for kind in c.layer_types for t in state_types(c, kind, packed)]
         params = [ty(*shape) for shape in weights.values()]
-        head = ty(1, 1, c.vocab_size)
+        head = ty("?", c.vocab_size) if packed else ty(1, 1, c.vocab_size)
         with ir.InsertionPoint(module.body):
-            entry = func.FuncOp("extend", ([ids, pos, *params, *states], [head, *states]))
-            gate_type = ty(c.intermediate_size, c.hidden_size)
-            packed_type = ty(2 * c.intermediate_size, c.hidden_size)
-            pack = func.FuncOp(
-                "pack_gate_up", ([gate_type, gate_type], [packed_type]), visibility="private"
-            )
-        with ir.InsertionPoint(pack.add_entry_block()):
-            merged = ConcatOp(packed_type, 0, list(pack.arguments))
-            func.ReturnOp([merged.result])
-        tags = [{}, {}] + [{"rsi.weight": ir.StringAttr.get(PREFIX + k)} for k in weights]
-        tags += [
+            entry = func.FuncOp("extend", ([*frame, *params, *states], [head, *states]))
+        if not packed:
+            with ir.InsertionPoint(module.body):
+                gate_type = ty(c.intermediate_size, c.hidden_size)
+                packed_type = ty(2 * c.intermediate_size, c.hidden_size)
+                pack = func.FuncOp(
+                    "pack_gate_up", ([gate_type, gate_type], [packed_type]), visibility="private"
+                )
+            with ir.InsertionPoint(pack.add_entry_block()):
+                merged = ConcatOp(packed_type, 0, list(pack.arguments))
+                func.ReturnOp([merged.result])
+        tags = [{"rsi.input": ir.StringAttr.get(n)} for n in FRAME] if packed else [{}, {}]
+        tags += [{"rsi.weight": ir.StringAttr.get(PREFIX + k)} for k in weights]
+        state_tags = [
             {"rsi.state": ir.StringAttr.get(f"layer{i}.{role}")}
             for i, kind in enumerate(c.layer_types)
-            for role in (("k", "v") if kind == "full_attention" else ("conv", "recurrent"))
+            for role in roles(kind)
         ]
+        if packed:
+            entry.attributes["rsi.contract"] = ir.StringAttr.get(PACKED)
+            entry.attributes["rsi.config"] = packed_config(c)
+            results = [ir.DictAttr.get({})]
+            for tag in state_tags:
+                mode = "append" if tag["rsi.state"].value.endswith((".k", ".v")) else "replace"
+                results.append(ir.DictAttr.get({**tag, "rsi.update": ir.StringAttr.get(mode)}))
+            entry.res_attrs = ir.ArrayAttr.get(results)
+        tags += state_tags
         entry.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(tag) for tag in tags])
         imports = {}
 
@@ -85,7 +125,8 @@ def program(c):
             if symbol not in imports:
                 with ir.InsertionPoint(module.body):
                     decl = func.FuncOp(symbol, ([v.type for v in args], results), visibility="private")
-                decl.attributes["rsi.contract"] = ir.StringAttr.get(contract or f"qwen35.{symbol}@1")
+                family = "qwen35.packed" if packed else "qwen35"
+                decl.attributes["rsi.contract"] = ir.StringAttr.get(contract or f"{family}.{symbol}@1")
                 if contract is None:
                     decl.attributes["rsi.impl"] = ir.StringAttr.get("torch." + symbol)
                     decl.attributes["rsi.native"] = ir.UnitAttr.get()
@@ -96,8 +137,10 @@ def program(c):
 
         with ir.InsertionPoint(entry.add_entry_block()):
             args = list(entry.arguments)
-            w = dict(zip(weights, args[2 : 2 + len(weights)], strict=True))
-            previous = args[2 + len(weights) :]
+            start = len(frame)
+            w = dict(zip(weights, args[start : start + len(weights)], strict=True))
+            previous = args[start + len(weights) :]
+            bounds = [args[2], args[4]] if packed else []
             embedding = w["embed_tokens.weight"]
             (x,) = call("embed", "embedding", [args[0], embedding], [hidden])
             rotary = call("rope", "text_positions", [args[1]], [trig, trig])
@@ -114,7 +157,7 @@ def program(c):
                 out, a, b = call(
                     kind,
                     site + kind,
-                    [norm, *state, *(rotary if full else []), *mixer_weights],
+                    [norm, *bounds, *state, *(rotary if full else []), *mixer_weights],
                     [hidden, *(v.type for v in state)],
                 )
                 updated.extend([a, b])
@@ -126,9 +169,17 @@ def program(c):
                     [hidden],
                 )
                 mlp_weights = [layer[f"mlp.{name}_proj.weight"] for name in ("gate", "up", "down")]
-                (change,) = call(f"mlp_{i}", site + "mlp", [norm, *mlp_weights], [hidden], MLP)
+                (change,) = call(
+                    "mlp" if packed else f"mlp_{i}",
+                    site + "mlp",
+                    [norm, *mlp_weights],
+                    [hidden],
+                    None if packed else MLP,
+                )
                 x = arith.AddFOp(residual, change).result
             (last,) = call("rms", "final_norm", [x, w["norm.weight"]], [hidden])
+            if packed:
+                (last,) = call("select", "readout", [last, args[3]], [hidden])
             (logits,) = call("head", "tied_head", [last, embedding], [head])
             func.ReturnOp([logits, *updated])
         module.operation.verify()

@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 case ${1:-cpu} in
   cpu)
-    for test in mlir/check mlir/test_framework mlir/test_packed_extend qwen35/test_import qwen35/test_timeline \
-                qwen35/test_decay qwen35/test_fusion qwen35/test_rsi; do
+    for test in mlir/check mlir/test_framework mlir/test_packed_extend qwen35/test_import qwen35/test_packed_model \
+                qwen35/test_timeline qwen35/test_decay qwen35/test_fusion qwen35/test_rsi; do
       uv run --no-project --python 3.12 "examples/$test.py"
     done
     if [[ -n ${RSI_OPT:-} ]]; then
