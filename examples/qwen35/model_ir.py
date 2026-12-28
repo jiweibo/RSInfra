@@ -69,7 +69,8 @@ def schema(c):
     for i, kind in enumerate(c.layer_types):
         if kind == "full_attention":
             slots.extend(
-                Slot(i, role, "append", (c.num_key_value_heads, c.head_dim), "bf16") for role in ("k", "v")
+                Slot(i, role, "append", (c.num_key_value_heads, c.head_dim), c.kv_dtype)
+                for role in ("k", "v")
             )
         elif kind == "linear_attention":
             slots.append(Slot(i, "conv", "replace", (c.conv_width, c.linear_conv_kernel_dim), "bf16"))

@@ -54,8 +54,12 @@ class PrefixTests(unittest.TestCase):
             altered = (*identity[:i], object(), *identity[i + 1 :])
             with patch.object(self.session, "identity", return_value=altered):
                 self.assertIsNone(self.session.lookup((1, 2, 3), (3,)))
-        self.assertFalse(self.session.rules.longer(5, 5, 0, 12, True, True))
-        self.assertFalse(self.session.rules.longer(5, 5, 0, 48, True, False))
+        self.assertFalse(self.session.rules.longer(5, 5, 0, False, True, True))
+        self.assertFalse(self.session.rules.longer(5, 5, 0, True, True, False))
+        pin, _ = next(iter(self.session.entries.values()))
+        image, size = self.db._pins[pin]
+        with patch.dict(self.db._pins, {pin: (type(image)(image.table, (None,) * len(image.fixed)), size)}):
+            self.assertIsNone(self.session.lookup((1, 2, 3), (3,)))
         with self.assertRaisesRegex(ValueError, "invalid cuts"):
             self.session.lookup((1, 2), (1,))
 

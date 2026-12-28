@@ -1,5 +1,9 @@
 # RSInfra：可持续自优化的推理引擎
 
+[RFC 0022 · 特性组合验收](docs/feature-matrix.md) 跟踪同一个 red 请求从三种有效权重的混合批，经前缀分支、分页和部分接受，到另一进程恢复并续跑。[组合规则](examples/mlir/composition.mlir) 与[双进程程序](examples/qwen35/verify_matrix.py)分别检查可见状态、许可和设备条件。CPU 执行了静态计算与 eager，联合 CUDA Graph 提交待验。
+
+[RFC 0021 · 跨模型导入](docs/model-families.md) 让真实 Pythia 与 Qwen3.5 共用打包帧、状态和提交协议。[小型 MoE](examples/mlir/moe.mlir) 单独验证动态路由、空专家和归并。[复验入口](examples/models/verify_models.py) 逐请求对照 Transformers 和标量参考。
+
 [RFC 0020 · CUDA Graph Lowering](docs/cuda-plan.md) 让[设备计划](examples/mlir/cuda-plan.mlir)编排 packed 单行准备、分段回放和完成事件。[验证入口](examples/qwen35/verify_cuda_plan.py)分别检查静态张量、实际提交和发射前回退。CPU 已验证，单卡新计划的实测待确认。
 
 [RFC 0019 · 通用推测执行](docs/speculation.md) 通过[轮次 MLIR](examples/mlir/speculate.mlir)编排独立 Draft 与 Target，分别检查 greedy 分支、概率修正和尾项消费。

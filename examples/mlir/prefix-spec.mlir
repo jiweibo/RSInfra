@@ -9,10 +9,8 @@ module {
     %ok = arith.andi %ab, %c : i1
     return %ok : i1
   }
-  func.func @longer(%length: index, %matched: index, %best: index, %slots: index,
-                    %identity: i1, %same_cuts: i1) -> i1 attributes {rsi.contract = "prefix.longer@1"} {
-    %all = arith.constant 48 : index
-    %complete = arith.cmpi eq, %slots, %all : index
+  func.func @longer(%length: index, %matched: index, %best: index, %complete: i1,
+                    %identity: i1, %same_cuts: i1) -> i1 attributes {rsi.contract = "prefix.longer@2"} {
     %covers = arith.cmpi eq, %length, %matched : index
     %longer = arith.cmpi ugt, %length, %best : index
     %abi = arith.andi %identity, %same_cuts : i1

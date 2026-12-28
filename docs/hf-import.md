@@ -1,5 +1,7 @@
 # HF → MLIR 导入契约
 
+[RFC 0021](model-families.md) 在统一入口中增加固定 Pythia 快照、独立输出头和 FP32 KV。下文保留早期设计与示例。
+
 [模型编译器 RFC](mlir-model-compiler.md) · [单层 MLIR 样例](../examples/mlir/decoder-layer.mlir)
 
 [实际运行的 Qwen3.5-0.8B 文本导入](../examples/qwen35/README.md) 已验证固定快照的 320 个文本参数槽位和共享输出头。该模型混合使用 18 层 Gated DeltaNet 与 6 层带输出门的全注意力。下文的 Qwen2 尺寸和 QKV bias 规则只用于原有结构示例。

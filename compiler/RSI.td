@@ -38,7 +38,7 @@ def RSI_Update : AttrDef<RSI_Dialect, "Update"> {
 def RSI_StagePair : Op<RSI_Dialect, "stage_pair"> {
   let summary = "Stage new K/V rows or replace a complete convolution/recurrent pair";
   let arguments = (ins RankedTensorOf<[I32]>:$segments,
-      RankedTensorOf<[BF16]>:$first, RankedTensorOf<[BF16, F32]>:$second,
+      RankedTensorOf<[BF16, F32]>:$first, RankedTensorOf<[BF16, F32]>:$second,
       Arg<RSI_View, "validated snapshot", [MemRead<RSI_Committed>]>:$view,
       Arg<RSI_Lease, "private destination", [MemWrite<RSI_Tentative>]>:$lease,
       RSI_Update:$update);

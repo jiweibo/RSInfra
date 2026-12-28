@@ -19,9 +19,10 @@ from test_import import fixture
 from test_packed_model import tiny
 
 
-def verify(text, expected=None):
-    with ir.Context():
-        ir.Module.parse(text).operation.verify()
+def verify(text, expected=None, *, registered_only=False):
+    if not registered_only:
+        with ir.Context():
+            ir.Module.parse(text).operation.verify()
     tool = os.getenv("RSI_OPT")
     if not tool:
         raise unittest.SkipTest("set RSI_OPT to test the registered verifier")
