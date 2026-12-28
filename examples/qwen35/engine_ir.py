@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from itertools import pairwise
 from pathlib import Path
 
+import acceptance
 import model_ir
 import torch
 from executor import lower
@@ -23,6 +24,7 @@ SCORES = "tensor<?x?xbf16>"
 class Work:
     view: View
     tokens: tuple[int, ...]
+    ticket: acceptance.Ticket | None = None
 
 
 def verify_step(module):
@@ -89,6 +91,7 @@ class Engine:
         require(self.store.model is model, "foreign store binding")
         self.history = []
         self._scope = None
+        self._authorized = None
         self.text = PROGRAM.read_text() if program is None else program
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {
@@ -148,8 +151,14 @@ class Engine:
             selected = scores[rows]
             end = item.view.length + r - l
             keep = None if discard else end
-            if not discard and self._decide is not None:
-                keep = self._decide(item, selected)
+            if item.ticket is not None:
+                require(not discard and self._decide is not None, "missing trial verifier")
+                proposal = self._decide(item, selected.clone())
+                keep = acceptance.verify(
+                    item.ticket, item, selected, proposal, self.store.view(item.view.seq) is not item.view
+                )
+            elif not discard and self._decide is not None:
+                keep = self._decide(item, selected.clone())
             require(
                 keep is None or type(keep) is int and keep == end,
                 "missing exact prefix, discard and replay",
@@ -174,6 +183,7 @@ class Engine:
         require(self._scope is None, "reentrant step")
         items = tuple(work)
         require(items and all(type(x.tokens) is tuple and x.tokens for x in items), "empty work")
+        require(all(x.ticket is self._authorized for x in items), "unauthorized speculative dispatch")
         first = self.model.calls
         self._record = {
             "model": self.model.digest,

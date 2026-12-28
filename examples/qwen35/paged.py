@@ -51,6 +51,7 @@ class PagedStore(Store):
         self.events = []
         self._pins = {}
         self._epochs = {}
+        self.on_invalidate = None
 
     @property
     def free(self):
@@ -132,12 +133,16 @@ class PagedStore(Store):
         self._ref(image.table, -1)
         del self._current[view.seq]
         self._epochs[view.seq] = view.epoch + 1
+        if self.on_invalidate is not None:
+            self.on_invalidate(view, None)
 
     def cancel(self, view):
         # Store.cancel would materialize a contiguous snapshot through _values.
         image = super()._values(view)
         new = View(view.seq, view.epoch + 1, view.version, view.length)
         self._current[view.seq] = (new, image)
+        if self.on_invalidate is not None:
+            self.on_invalidate(view, new)
         return new
 
     def _transfer(self, table, start, end, values, *, private=None):

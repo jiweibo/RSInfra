@@ -22,12 +22,68 @@ BINARY = {
     "arith.ori": operator.or_,
     "arith.xori": operator.xor,
 }
-CMP = {0: operator.eq, 1: operator.ne, 6: operator.lt, 7: operator.le, 8: operator.gt, 9: operator.ge}
+CMP = (
+    operator.eq,
+    operator.ne,
+    operator.lt,
+    operator.le,
+    operator.gt,
+    operator.ge,
+    operator.lt,
+    operator.le,
+    operator.gt,
+    operator.ge,
+)
+WIDTH = {f"i{w}": w for w in (1, 8, 16, 32, 64)}
 
 
-def checked(x):
-    require(type(x) in (int, bool) and 0 <= x <= LIMIT, "index overflow or negative value")
+def scalar(t):
+    require(t in WIDTH or t == "index", f"unsupported scalar type {t}")
+    return t
+
+
+def checked(x, t="index"):
+    if t == "i1":
+        require(type(x) is bool, "expected i1 predicate")
+    else:
+        upper = LIMIT if t == "index" else (1 << WIDTH[t]) - 1
+        require(type(x) is int and 0 <= x <= upper, f"{t} overflow or negative value")
     return x
+
+
+def bits(value, t):
+    # Fixed width constants may print as negative. The ABI uses unsigned bit patterns.
+    if t == "index":
+        return checked(value)
+    value = int(value) & ((1 << WIDTH[t]) - 1)
+    return value == 1 if t == "i1" else value
+
+
+def comparison(predicate, t):
+    require(0 <= predicate < len(CMP), "unsupported predicate")
+
+    def compare(x, y):
+        if 2 <= predicate <= 5 and t != "index":
+            sign = 1 << (WIDTH[t] - 1)
+            x, y = (int(x) ^ sign) - sign, (int(y) ^ sign) - sign
+        return CMP[predicate](x, y)
+
+    return compare
+
+
+def select(flag, yes, no):
+    return yes if checked(flag, "i1") else no
+
+
+def binary(code, t):
+    require(code in BINARY, f"unsupported rule {code}")
+
+    def compute(x, y):
+        if code in ("arith.divui", "arith.remui", "arith.ceildivui"):
+            require(y != 0, "undefined division by zero")
+        return bits(BINARY[code](int(x), int(y)), t)
+
+    return compute
 
 
 def subview(buffer, offset, size):
@@ -48,6 +104,9 @@ def bind(module, name, stack=()):
     require(len(fn.body.blocks) == 1, "expected one rule block")
     slots = {v: i for i, v in enumerate(fn.arguments)}
     types = tuple(str(v.type) for v in fn.arguments)
+    for t in (*types, *map(str, fn.type.results)):
+        if t not in ("memref<?xindex>", "memref<?xbf16>"):
+            scalar(t)
     steps = []
     for op in fn.entry_block.operations:
         code = op.operation.name
@@ -55,20 +114,25 @@ def bind(module, name, stack=()):
         if code == "func.return":
             outputs = args
             break
+        if "overflowFlags" in op.attributes:
+            require(
+                str(op.attributes["overflowFlags"]) == "#arith.overflow<none>", "unsupported overflow flags"
+            )
+        if "isExact" in op.attributes:
+            raise ValueError("unsupported exact division")
+        ty = None if not op.results or code == "memref.subview" else scalar(str(op.results[0].type))
         if code == "func.call":
             target = op.attributes["callee"].value
             impl = bind(module, target, (*stack, name))
         elif code == "arith.constant":
-            value = checked(op.attributes["value"].value)
+            value = bits(op.attributes["value"].value, ty)
 
             def impl(value=value):
                 return value
         elif code == "arith.select":
-
-            def impl(flag, yes, no):
-                return yes if flag else no
+            impl = select
         elif code == "arith.cmpi":
-            impl = CMP[op.attributes["predicate"].value]
+            impl = comparison(op.attributes["predicate"].value, scalar(str(op.operands[0].type)))
         elif code == "memref.load":
             impl = operator.getitem
         elif code == "memref.subview":
@@ -77,23 +141,19 @@ def bind(module, name, stack=()):
         elif code == "memref.copy":
             impl = copy_row
         else:
-            require(code in BINARY, f"unsupported rule {code}")
-            impl = BINARY[code]
+            impl = binary(code, ty)
         require(len(op.results) <= 1, "expected single-result primitive")
         for v in op.results:
             slots[v] = len(slots)
-        steps.append((impl, args, len(op.results), code == "memref.subview"))
+        steps.append((impl, args, len(op.results), ty))
 
     def run(*values):
         for t, v in zip(types, values, strict=True):
-            if t == "index":
-                require(type(v) is int, "expected index")
-                checked(v)
-            elif t == "i1":
-                require(type(v) is bool, "expected predicate")
+            if t in WIDTH or t == "index":
+                checked(v, t)
         registers = list(values)
         copies = 0
-        for action, indices, count, buffer in steps:
+        for action, indices, count, ty in steps:
             operands = [registers[i] for i in indices]
             if action is copy_row:
                 require(name in ("scatter", "gather") and not copies, "wrong copy effect")
@@ -109,7 +169,7 @@ def bind(module, name, stack=()):
                 copies += 1
             result = action(*operands)
             if count:
-                registers.append(result if buffer else checked(result))
+                registers.append(result if ty is None else checked(result, ty))
         if name in ("scatter", "gather"):
             require(copies == 1, "missing storage transfer")
         result = tuple(registers[i] for i in outputs)

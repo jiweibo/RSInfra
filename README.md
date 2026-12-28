@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+当前规则与发布行为以 [RFC 0013](docs/rule-publication.md) 为准。试算与重放必须经 Session 准入，取消会同步更新等待队列和历史。
+
 **架构提案 · Draft**　这里把 RSI（Recursive Self-Improvement）理解为：引擎在服务期间持续积累证据，Agent 据此改进推理实现和搜索策略。仓库包含最小 RSI Dialect、候选选型原型和已在单张 H20 上跑通的 [Qwen3.5-0.8B 文本执行器](examples/qwen35/README.md)。完整推理服务仍在设计中。
 
 [RFC 0003–0012 统一架构评审](docs/ir-architecture-review.md) 从同一批请求和一次候选替换出发，标出各层的决策权、实际执行路径和可复现的反例。
