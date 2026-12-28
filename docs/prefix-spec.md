@@ -1,5 +1,7 @@
 # RFC 0012 · 完整前缀命中与推测验收
 
+[RFC 0021](model-families.md) 把 `prefix.longer@1` 的固定槽数改为 `prefix.longer@2` 的完整性布尔量。Store 按实际页表与替换槽逐项检查，原 Qwen 的验收数量保持 48。
+
 [RFC 0019](speculation.md) 在保留本文 greedy 验收的基础上增加独立候选生成、路径掩码、单项随机验收和消费回执。
 
 [RFC 0016](multi-lora.md) 在缓存身份的权重项加入有效参数版本。`None`、不同适配器和同名新版本不得共享旧前缀，分支和显式 pin 也需检查实际归属。

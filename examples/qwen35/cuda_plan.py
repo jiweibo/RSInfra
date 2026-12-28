@@ -135,6 +135,11 @@ class Image:
         with ir.Context():
             module = ir.Module.parse(bound.text)
             module.operation.verify()
+            self.expected_sites = [
+                op.attributes["rsi.site"].value
+                for op in ir.SymbolTable(module.operation)["extend"].entry_block.operations
+                if op.operation.name == "func.call"
+            ]
             self.execute = lower(module, "extend", imports, overrides={"mlp_selected": (selected, fn)})
         self.db.synchronize()
         self.cost["allocate_ms"] = elapsed(start)
@@ -222,10 +227,11 @@ class Image:
     def seal(self):
         self.db.synchronize()
         require(
-            len(self.graphs) == 7
-            and len(self.links) == 6
-            and len(set(self.sites)) == len(self.sites) == 101
-            and len(self.outputs) == 49,
+            len(self.graphs) == 1 + len(self.plan.bridges)
+            and len(self.links) == len(self.plan.bridges)
+            and self.sites == self.expected_sites
+            and len(set(self.sites)) == len(self.sites)
+            and len(self.outputs) == 1 + len(self.model.schema),
             "incomplete capture",
         )
         self.pins = self.direct()
@@ -280,7 +286,7 @@ class Launch:
         start = 5 + len(image.weights)
         if image.model.lora:
             db.check_parameters((view,), *image.params)
-        self.trace["pages"] = image.stage(view, args[0], args[1], args[start : start + 48])
+        self.trace["pages"] = image.stage(view, args[0], args[1], args[start : start + len(image.model.schema)])
 
     def segment(self):
         i = self.trace["submitted"]
@@ -297,7 +303,9 @@ class Launch:
 
     def record(self):
         require(
-            self.trace["submitted"] == 7 and self.trace["contexts"] == 6 and self.event is None,
+            self.trace["submitted"] == len(self.image.graphs)
+            and self.trace["contexts"] == len(self.image.links)
+            and self.event is None,
             "incomplete replay",
         )
         self.event = torch.cuda.current_stream(self.image.model.device).record_event()

@@ -9,7 +9,7 @@ from schedule import Scheduler
 
 SPEC = {
     "compatible": ("prefix.compatible@1", "(i1, i1, i1, i1, i1, i1) -> i1"),
-    "longer": ("prefix.longer@1", "(index, index, index, index, i1, i1) -> i1"),
+    "longer": ("prefix.longer@2", "(index, index, index, i1, i1, i1) -> i1"),
     "compare": ("spec.compare@1", "(index, index, index, i1) -> (index, i1)"),
     "resolve": ("spec.resolve@1", "(index, index, index, i1, i1) -> (i1, index, index, i1)"),
 }
@@ -147,11 +147,10 @@ class Session:
             compatible = self.rules.compatible(*matches)
             prefix = len(ids) if tuple(tokens[: len(ids)]) == ids else 0
             exact = tuple(cuts[: len(parts)]) == parts
-            # Pins are minted only by Store.pin for whole immutable images, never by a KV-only hit.
-            slots = 48 if pin in self.store._pins else 0
-            if self.rules.longer(len(ids), prefix, best, slots, compatible, exact):
+            complete = self.store.covers(pin, len(ids))
+            if self.rules.longer(len(ids), prefix, best, complete, compatible, exact):
                 require(
-                    all(matches) and exact and slots == 48 and prefix == len(ids) > best,
+                    all(matches) and exact and complete and prefix == len(ids) > best,
                     "unsafe prefix hit",
                 )
                 best, hit = len(ids), (key, pin, prediction)

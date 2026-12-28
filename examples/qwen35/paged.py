@@ -30,7 +30,7 @@ class Image:
 
 
 class PagedStore(Store):
-    """One page number addresses a bundle of all 12 K/V rows. Storage is fixed at binding."""
+    """One page number addresses all declared K/V banks. Storage is fixed at binding."""
 
     def __init__(self, model, pages, *, text=None):
         super().__init__(model)
@@ -38,6 +38,7 @@ class PagedStore(Store):
         self.page_rows = self.rules.page_rows()
         self.bank_order = self.rules.bank_order
         self.kv = tuple(i for i, slot in enumerate(model.schema) if slot.mode == "append")
+        require(self.kv and all(model.schema[i].dtype == "bf16" for i in self.kv), "BF16 KV required")
         if self.bank_order == "vk":
             self.kv = tuple(i ^ 1 for i in self.kv)
         self.width = model.c.num_key_value_heads * model.c.head_dim
@@ -120,6 +121,29 @@ class PagedStore(Store):
         self._ref(image.table, 1)
         self._pins[token] = (image, view.length)
         return token
+
+    def covers(self, token, length):
+        """Validate the pinned allocation and actual replacement tensors before a hit."""
+        if token not in self._pins:
+            return False
+        image, size = self._pins[token]
+        if size != length or len(image.fixed) != len(self.model.schema):
+            return False
+        rows = (length + self.page_rows - 1) // self.page_rows
+        if len(image.table) != rows or len({self._validate(p) for p in image.table}) != rows:
+            return False
+        for i, (value, expected) in enumerate(zip(image.fixed, self._empty, strict=True)):
+            if i in self.kv:
+                if value is not None:
+                    return False
+            elif not (
+                isinstance(value, torch.Tensor)
+                and value.shape == expected.shape
+                and value.dtype == expected.dtype
+                and value.device == expected.device
+            ):
+                return False
+        return True
 
     def unpin(self, token):
         require(token in self._pins, "stale reader")

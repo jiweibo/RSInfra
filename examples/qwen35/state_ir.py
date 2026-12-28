@@ -38,10 +38,17 @@ def stage_module(c):
         results.append(f"%d{i}")
         types.append(delta)
     result_types = ", ".join(types)
+    contract = 'rsi.contract = "qwen35.stage@1"'
+    if c.kv_dtype == "f32":
+        require(all(s.mode == "append" for s in schema), "expected KV-only projection")
+        contract = (
+            f'rsi.contract = "state.kv@1", rsi.layers = {len(types)} : i64, '
+            f'rsi.heads = {c.num_key_value_heads} : i64, rsi.width = {c.head_dim} : i64'
+        )
     return (
         "module {\n  func.func @stage(\n      "
         + ",\n      ".join(args)
-        + f') -> ({result_types}) attributes {{rsi.contract = "qwen35.stage@1"}} {{\n'
+        + f') -> ({result_types}) attributes {{{contract}}} {{\n'
         + "\n".join(body)
         + f"\n    return {', '.join(results)} : {result_types}\n  }}\n}}\n"
     )

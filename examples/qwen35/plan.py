@@ -133,14 +133,20 @@ class Plan:
         self.engine, self.model, self.store = engine, engine.model, engine.store
         if self.model.lora:
             require(hasattr(self.store, "parameters"), "missing adapter store")
-            if text is None:
-                from rules import MLIR
+        if text is None:
+            from rules import MLIR
 
-                with ir.Context():
-                    template = ir.Module.parse((MLIR / "plan.mlir").read_text())
+            with ir.Context():
+                template = ir.Module.parse((MLIR / "plan.mlir").read_text())
+                plan = ir.SymbolTable(template.operation)["plan"]
+                bridges = [s.layer for s in self.model.schema if s.role == "k"]
+                if tuple(plan.attributes["rsi.segments"]) != tuple(bridges):
+                    plan.attributes["rsi.segments"] = ir.DenseI64ArrayAttr.get(bridges)
+                    text = str(template)
+                if self.model.lora:
                     (dispatch,) = [
                         op
-                        for op in ir.SymbolTable(template.operation)["plan"].entry_block.operations
+                        for op in plan.entry_block.operations
                         if "rsi.bind" in op.attributes
                     ]
                     dispatch.attributes["rsi.symbol"] = ir.StringAttr.get("lora_mlp")

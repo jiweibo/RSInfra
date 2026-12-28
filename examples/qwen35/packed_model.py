@@ -54,7 +54,7 @@ class Frame:
         require(
             len(self.past_splits) == len(self.segments) and self.past_splits[0] == 0, "invalid past_splits"
         )
-        require(not {248053, 248054, 248056, 248057}.intersection(self.tokens), "expected text tokens")
+        require(not set(c.blocked_tokens).intersection(self.tokens), "expected text tokens")
         require(len(self.positions) == t, "positions length")
         for (l, r), (a, b) in zip(pairwise(self.segments), pairwise(self.past_splits), strict=True):
             past = b - a
@@ -268,7 +268,61 @@ def frozen_config(c):
     return c if isinstance(c, Config) else Config(freeze(vars(c)))
 
 
-class PackedModel:
+class PackedEntry:
+    """Shared frame, state, generation and dispatch checks for bound tensor programs."""
+
+    def identity(self):
+        # Inference tensors have no version counter. Their loader must own an immutable generation.
+        return (
+            self.lora,
+            self.contract,
+            self.generation,
+            self.score_type,
+            self.c,
+            self.schema,
+            tuple((id(w), w.data_ptr(), None if w.is_inference() else w._version) for w in self.weights),
+        )
+
+    def check_identity(self):
+        require(self.identity() == self._identity, "stale model or weight generation")
+
+    @torch.inference_mode()
+    def extend(self, frame, states, *, trace=None, execute=None, parameters=()):
+        self.check_identity()
+        frame.validate(self.c)
+        batch = len(frame.segments) - 1
+        check_slots(self.c, self.device, states, batch, frame.past_splits[-1])
+        require(len(parameters) == (2 if self.lora else 0), "wrong parameter arity")
+        if self.lora:
+            from lora import check_inputs
+
+            check_inputs(*parameters, batch, self.c, self.device)
+        # Segment metadata remains on the host. No device-to-host index readback.
+        self.calls += 1
+        scores, *pending = (self._execute if execute is None else execute)(
+            torch.tensor(frame.tokens, dtype=torch.int64, device=self.device),
+            torch.tensor(frame.positions, dtype=torch.int64, device=self.device),
+            torch.tensor(frame.segments, dtype=torch.int32, device="cpu"),
+            torch.tensor(frame.readouts, dtype=torch.int32, device=self.device),
+            torch.tensor(frame.past_splits, dtype=torch.int64, device="cpu"),
+            *self.weights,
+            *states,
+            *parameters,
+            trace=trace,
+        )
+        require(
+            scores.shape == (len(frame.readouts), self.c.vocab_size)
+            and scores.dtype == {"bf16": torch.bfloat16, "f32": torch.float32}[self.score_type]
+            and scores.device == self.device,
+            "bad scores",
+        )
+        check_slots(self.c, self.device, pending, batch, len(frame.tokens))
+        return scores, tuple(pending)
+
+
+class PackedModel(PackedEntry):
+    score_type = "bf16"
+
     def __init__(self, c, weights, *, generation=1, lora=False):
         require(type(generation) is int and generation > 0, "invalid generation")
         require(type(lora) is bool, "expected boolean LoRA mode")
@@ -315,53 +369,6 @@ class PackedModel:
             self._execute = lower(module, "extend", adapters)
         self.calls = 0
 
-    def identity(self):
-        # Inference tensors have no version counter. Their loader must own an immutable generation.
-        return (
-            self.lora,
-            self.contract,
-            self.generation,
-            self.c,
-            self.schema,
-            tuple((id(w), w.data_ptr(), None if w.is_inference() else w._version) for w in self.weights),
-        )
-
-    def check_identity(self):
-        require(self.identity() == self._identity, "stale model or weight generation")
-
-    @torch.inference_mode()
-    def extend(self, frame, states, *, trace=None, execute=None, parameters=()):
-        self.check_identity()
-        frame.validate(self.c)
-        batch = len(frame.segments) - 1
-        check_slots(self.c, self.device, states, batch, frame.past_splits[-1])
-        require(len(parameters) == (2 if self.lora else 0), "wrong parameter arity")
-        if self.lora:
-            from lora import check_inputs
-
-            check_inputs(*parameters, batch, self.c, self.device)
-        # Segment metadata remains on the host. No device-to-host index readback.
-        self.calls += 1
-        scores, *pending = (self._execute if execute is None else execute)(
-            torch.tensor(frame.tokens, dtype=torch.int64, device=self.device),
-            torch.tensor(frame.positions, dtype=torch.int64, device=self.device),
-            torch.tensor(frame.segments, dtype=torch.int32, device="cpu"),
-            torch.tensor(frame.readouts, dtype=torch.int32, device=self.device),
-            torch.tensor(frame.past_splits, dtype=torch.int64, device="cpu"),
-            *self.weights,
-            *states,
-            *parameters,
-            trace=trace,
-        )
-        require(
-            scores.shape == (len(frame.readouts), self.c.vocab_size)
-            and scores.dtype == torch.bfloat16
-            and scores.device == self.device,
-            "bad scores",
-        )
-        check_slots(self.c, self.device, pending, batch, len(frame.tokens))
-        return scores, tuple(pending)
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -378,7 +385,7 @@ if __name__ == "__main__":
                 "schema": model_ir.PACKED,
                 "revision": REVISION,
                 "weights": len(model.weights),
-                "slots": 2 * len(model.c.layer_types),
+                "slots": len(model.schema),
                 "sha256": model.digest,
             }
         )

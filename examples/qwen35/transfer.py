@@ -196,7 +196,7 @@ def identity(session, adapter, peer):
 
 
 def slot_names(model):
-    return tuple(f"layer{i // 2}.{slot.role}" for i, slot in enumerate(model.schema))
+    return tuple(slot.name for slot in model.schema)
 
 
 def check_history(h, model):
@@ -406,7 +406,7 @@ class Receiver:
             "target sequence already used",
         )
         names = slot_names(db.model)
-        require(len(names) == len(tensors) == 48 and set(tensors) == set(names), "incomplete snapshot")
+        require(len(names) == len(tensors) and set(tensors) == set(names), "incomplete snapshot")
         values = tuple(tensors[name] for name in names)
         check_slots(db.model.c, torch.device("cpu"), values, 1, view.length)
         require(all(torch.isfinite(t).all().item() for t in values), "nonfinite state")

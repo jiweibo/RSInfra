@@ -28,7 +28,7 @@ class Work:
     ticket: acceptance.Ticket | None = None
 
 
-def verify_step(module, contract=model_ir.PACKED):
+def verify_step(module, contract=model_ir.PACKED, scores_type=SCORES):
     """Restrict tickets to their intended consumers before resolving any host imports."""
     module.operation.verify()
     table = ir.SymbolTable(module.operation)
@@ -85,7 +85,7 @@ def verify_step(module, contract=model_ir.PACKED):
     event = ["index"] if streams else []
     lease, *read = check("acquire", [work, frame], ["index", *event], "read.view")
     scores, writes, *done = check(
-        "invoke", [frame, lease, *read], [SCORES, "index", *event], "produce.updates"
+        "invoke", [frame, lease, *read], [scores_type, "index", *event], "produce.updates"
     )
     invoke = table["invoke"].attributes
     require(
@@ -114,9 +114,10 @@ class Engine:
         self.history = []
         self._scope = None
         self._authorized = None
-        self.text = (
-            PROGRAM.read_text().replace(model_ir.PACKED, model.contract) if program is None else program
-        )
+        scores = f"tensor<?x?x{model.score_type}>"
+        if program is None:
+            program = PROGRAM.read_text().replace(model_ir.PACKED, model.contract).replace(SCORES, scores)
+        self.text = program
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {
             "host.pack": self._pack,
@@ -128,7 +129,7 @@ class Engine:
         }
         with ir.Context():
             module = ir.Module.parse(self.text)
-            lanes = verify_step(module, model.contract)
+            lanes = verify_step(module, model.contract, scores)
             if lanes:
                 from streams import StreamStep
 

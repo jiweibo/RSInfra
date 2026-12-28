@@ -101,9 +101,11 @@ LogicalResult StagePair::verify() {
            t.getShape().drop_front() == shape;
   };
   if (getUpdate().getKind() == "append") {
-    if (x != y || !tail(x, {2, 256}))
+    if (x != y || x.getRank() != 3 || !x.isDynamicDim(0) ||
+        x.getDimSize(1) <= 0 || x.getDimSize(2) <= 0)
       return emitOpError("expected a packed KV pair");
-  } else if (!tail(x, {6144, 4}) || !tail(y, {16, 128, 128}) ||
+  } else if (!x.getElementType().isBF16() || !tail(x, {6144, 4}) ||
+             !tail(y, {16, 128, 128}) ||
              !y.getElementType().isF32()) {
     return emitOpError("expected a GDN window and FP32 recurrence");
   }
@@ -128,8 +130,17 @@ template <typename Op> static LogicalResult verifyEffects(Op op) {
 }
 
 // One ordered use of each pair. No casts, hidden consumers, or extra writes.
-static LogicalResult verifyStage(func::FuncOp fn, bool full) {
-  unsigned count = full ? 24 : 1;
+static LogicalResult verifyStage(func::FuncOp fn, StringRef contract) {
+  bool qwen = contract == "qwen35.stage@1", dense = contract == "state.kv@1";
+  auto dimension = [&](StringRef key) -> int64_t {
+    auto a = fn->getAttrOfType<IntegerAttr>(key);
+    return a && a.getType().isInteger(64) ? a.getInt() : -1;
+  };
+  // The legacy Qwen contract keeps its exact checkpoint constraints.
+  unsigned count = dense ? fn.getNumResults() : qwen ? 24 : 1;
+  if (dense && (!count || dimension("rsi.layers") != count ||
+                dimension("rsi.heads") <= 0 || dimension("rsi.width") <= 0))
+    return fn.emitError("invalid KV dimensions");
   if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 + 4 * count ||
       fn.getNumResults() != count)
     return fn.emitError("incomplete state signature");
@@ -144,8 +155,17 @@ static LogicalResult verifyStage(func::FuncOp fn, bool full) {
     ++it;
     StringRef group = op.getView().getType().getGroup();
     bool kv = op.getUpdate().getKind() == "append";
-    if (full && (group != "layer" + std::to_string(i) || kv != (i % 4 == 3)))
-      return op.emitOpError("unexpected Qwen state group or update");
+    auto first = op.getFirst().getType();
+    if (dense) {
+      if (!kv || group != "layer" + std::to_string(i) || !first.getElementType().isF32() ||
+          first.getDimSize(1) != dimension("rsi.heads") || first.getDimSize(2) != dimension("rsi.width"))
+        return op.emitOpError("unexpected KV group or layout");
+    } else {
+      if (qwen && (group != "layer" + std::to_string(i) || kv != (i % 4 == 3)))
+        return op.emitOpError("unexpected Qwen state group or update");
+      if (kv && (!first.getElementType().isBF16() || first.getDimSize(1) != 2 || first.getDimSize(2) != 256))
+        return op.emitOpError("expected a packed KV pair");
+    }
     unsigned base = 1 + 4 * i;
     if (op.getSegments() != fn.getArgument(0) ||
         !llvm::equal(op->getOperands().drop_front(), fn.getArguments().slice(base, 4)))
@@ -202,7 +222,8 @@ static LogicalResult verifyResources(func::FuncOp fn) {
   llvm::StringSet<> names;
   unsigned state = 0;
   bool routed = tag(fn, "rsi.contract") == "qwen35.packed_extend@2";
-  Value embedding, segments, selector, table, up;
+  bool neox = tag(fn, "rsi.contract") == "neox.packed_extend@1";
+  Value embedding, head, segments, selector, table, up;
   StringRef targetWeight = "model.language_model.layers.0.mlp.up_proj.weight";
   for (auto arg : fn.getArguments()) {
     unsigned i = arg.getArgNumber();
@@ -221,8 +242,10 @@ static LogicalResult verifyResources(func::FuncOp fn) {
     StringRef name = (input ? input : weight ? weight : slot).getValue();
     if (name.empty() || !names.insert(name).second)
       return fn.emitError("duplicate or empty resource identity ") << name;
-    if (weight && name == "model.language_model.embed_tokens.weight")
+    if (weight && name == (neox ? "gpt_neox.embed_in.weight" : "model.language_model.embed_tokens.weight"))
       embedding = arg;
+    if (neox && weight && name == "embed_out.weight")
+      head = arg;
     if (input && name == "segments")
       segments = arg;
     if (input && name == "adapter_ids")
@@ -245,7 +268,9 @@ static LogicalResult verifyResources(func::FuncOp fn) {
       return fn.emitError("state provenance mismatch for ") << name;
     auto target = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
     StringRef kind = target ? tag(target, "rsi.contract") : StringRef();
-    bool append = kind == "qwen35.packed.full_attention@1";
+    bool append = kind == (neox ? "neox.packed.attention@1" : "qwen35.packed.full_attention@1");
+    if (neox && !append)
+      return fn.emitError("expected NeoX KV producer");
     std::string layer = std::to_string((state - 1) / 2);
     StringRef role = append ? (lane ? ".v" : ".k") : (lane ? ".recurrent" : ".conv");
     if (name != ("layer" + layer + role).str() ||
@@ -260,6 +285,26 @@ static LogicalResult verifyResources(func::FuncOp fn) {
     return fn.emitError("incomplete state or weight declaration");
   if (!routed && selector)
     return fn.emitError("dynamic selectors require packed_extend@2");
+  if (neox) {
+    auto config = fn->getAttrOfType<DictionaryAttr>("rsi.config");
+    auto layers = config ? config.getAs<IntegerAttr>("layers") : IntegerAttr();
+    auto tied = fn->getAttrOfType<BoolAttr>("rsi.tied");
+    if (!layers || !layers.getType().isInteger(64) || layers.getInt() != state / 2 ||
+        !tied || tied.getValue() == static_cast<bool>(head))
+      return fn.emitError("invalid NeoX layer count or sharing policy");
+    if (!tied.getValue()) {
+      auto soleUse = [&](Value value, StringRef site) {
+        if (!value.hasOneUse())
+          return false;
+        auto &use = *value.getUses().begin();
+        auto op = dyn_cast<func::CallOp>(use.getOwner());
+        return op && use.getOperandNumber() == 1 && tag(op, "rsi.site") == site;
+      };
+      if (!soleUse(embedding, "embedding") || !soleUse(head, "head"))
+        return fn.emitError("expected independent embedding and output weights");
+      return success();
+    }
+  }
   if (routed) {
     if (!segments || !up || !selector || !table || !selector.hasOneUse() ||
         !table.hasOneUse() || fn.getArgument(fn.getNumArguments()-2) != selector)
@@ -482,7 +527,8 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
-  if ((contract == "qwen35.packed_extend@1" || contract == "qwen35.packed_extend@2") &&
+  if ((contract == "neox.packed_extend@1" || contract == "qwen35.packed_extend@1" ||
+       contract == "qwen35.packed_extend@2") &&
       failed(verifyResources(fn)))
     return failure();
   if ((contract == "graph.prepare@1" || contract == "graph.submit@1") &&
@@ -496,8 +542,8 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     return failure();
   if (contract == "plan.step@1" && failed(verifyEvents(fn)))
     return failure();
-  if (contract == "state.pair@1" || contract == "qwen35.stage@1")
-    return verifyStage(fn, contract == "qwen35.stage@1");
+  if (contract == "state.pair@1" || contract == "qwen35.stage@1" || contract == "state.kv@1")
+    return verifyStage(fn, contract);
   if (contract == "qwen35.linear_attention@1" && !fn.isExternal()) {
     // This expansion explicitly extracts one row in decode_project. The
     // original unexpanded import still permits multi-token prefill.
