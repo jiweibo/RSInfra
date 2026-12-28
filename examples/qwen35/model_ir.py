@@ -27,6 +27,8 @@ def tensor(*shape, dtype="bf16"):
 
 
 PACKED = "qwen35.packed_extend@1"
+LORA = "qwen35.packed_extend@2"
+UP_WEIGHT = "layers.0.mlp.up_proj.weight"
 FRAME = ("tokens", "positions", "segments", "readouts", "past_splits")
 
 
@@ -98,8 +100,10 @@ def signatures(c):
     }
 
 
-def program(c, *, packed=False):
+def program(c, *, packed=False, lora=False):
     """One layer builder for the legacy single request and packed tensor ABIs."""
+    if lora and not packed:
+        raise ValueError("dynamic parameters require a packed frame")
     weights = specs(c)
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.create()
@@ -116,7 +120,8 @@ def program(c, *, packed=False):
         params = [ty(*shape) for shape in weights.values()]
         head = ty("?", c.vocab_size) if packed else ty(1, 1, c.vocab_size)
         with ir.InsertionPoint(module.body):
-            entry = func.FuncOp("extend", ([*frame, *params, *states], [head, *states]))
+            dynamic = [i32, ty("?", c.intermediate_size, c.hidden_size)] if lora else []
+            entry = func.FuncOp("extend", ([*frame, *params, *states, *dynamic], [head, *states]))
         if not packed:
             with ir.InsertionPoint(module.body):
                 gate_type = ty(c.intermediate_size, c.hidden_size)
@@ -131,7 +136,7 @@ def program(c, *, packed=False):
         tags += [{"rsi.weight": ir.StringAttr.get(PREFIX + k)} for k in weights]
         state_tags = [{"rsi.state": ir.StringAttr.get(slot.name)} for slot in slots]
         if packed:
-            entry.attributes["rsi.contract"] = ir.StringAttr.get(PACKED)
+            entry.attributes["rsi.contract"] = ir.StringAttr.get(LORA if lora else PACKED)
             entry.attributes["rsi.config"] = packed_config(c)
             results = [ir.DictAttr.get({})]
             for tag, slot in zip(state_tags, slots, strict=True):
@@ -139,6 +144,11 @@ def program(c, *, packed=False):
                 results.append(ir.DictAttr.get({**tag, "rsi.update": ir.StringAttr.get(mode)}))
             entry.res_attrs = ir.ArrayAttr.get(results)
         tags += state_tags
+        if lora:
+            tags += [
+                {"rsi.input": ir.StringAttr.get("adapter_ids")},
+                {"rsi.parameter": ir.StringAttr.get(PREFIX + UP_WEIGHT)},
+            ]
         entry.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(tag) for tag in tags])
         imports = {}
 
@@ -165,12 +175,17 @@ def program(c, *, packed=False):
             embedding = w["embed_tokens.weight"]
             (x,) = call("embed", "embedding", [args[0], embedding], [hidden])
             rotary = call("rope", "text_positions", [args[1]], [trig, trig])
+
+            def rms(site, x, scale):
+                operands = [x, scale, args[2]] if lora else [x, scale]
+                return call("segment_rms" if lora else "rms", site, operands, [hidden])[0]
+
             updated = []
             for i, kind in enumerate(c.layer_types):
                 site = f"decoder.layers[{i}]."
                 prefix = f"layers.{i}."
                 layer = {key.removeprefix(prefix): val for key, val in w.items() if key.startswith(prefix)}
-                (norm,) = call("rms", site + "input_norm", [x, layer["input_layernorm.weight"]], [hidden])
+                norm = rms(site + "input_norm", x, layer["input_layernorm.weight"])
                 state = previous[2 * i : 2 * i + 2]
                 full = kind == "full_attention"
                 mixer = "self_attn." if full else "linear_attn."
@@ -183,22 +198,18 @@ def program(c, *, packed=False):
                 )
                 updated.extend([a, b])
                 residual = arith.AddFOp(x, out).result
-                (norm,) = call(
-                    "rms",
-                    site + "post_norm",
-                    [residual, layer["post_attention_layernorm.weight"]],
-                    [hidden],
-                )
+                norm = rms(site + "post_norm", residual, layer["post_attention_layernorm.weight"])
                 mlp_weights = [layer[f"mlp.{name}_proj.weight"] for name in ("gate", "up", "down")]
+                routed = lora and i == 0
                 (change,) = call(
-                    "mlp" if packed else f"mlp_{i}",
+                    "lora_mlp" if routed else "mlp" if packed else f"mlp_{i}",
                     site + "mlp",
-                    [norm, *mlp_weights],
+                    [norm, *mlp_weights, *([args[2], args[-2], args[-1]] if routed else [])],
                     [hidden],
                     None if packed else MLP,
                 )
                 x = arith.AddFOp(residual, change).result
-            (last,) = call("rms", "final_norm", [x, w["norm.weight"]], [hidden])
+            last = rms("final_norm", x, w["norm.weight"])
             if packed:
                 (last,) = call("select", "readout", [last, args[3]], [hidden])
             (logits,) = call("head", "tied_head", [last, embedding], [head])

@@ -1,5 +1,20 @@
 # Qwen3.5-0.8B 文本推理
 
+## 多适配器验证
+
+[核心契约](../../docs/core-contracts.md) 与 [Multi-LoRA](../../docs/multi-lora.md) 复用本目录的模型和分页状态。测试适配器从固定种子生成，没有训练过。按下文准备固定 `MODEL` 和 MLIR 21.1.8 的 `rsi-opt`，从仓库根目录执行。每次运行使用新目录。
+
+```bash
+RSI_OPT="$PWD/build/native/rsi-opt" uv run --no-project --python 3.12 examples/qwen35/test_core.py
+RSI_OPT="$PWD/build/native/rsi-opt" uv run --no-project --python 3.12 examples/qwen35/test_lora.py
+uv run --no-project --python 3.12 examples/qwen35/verify_lora.py "$MODEL" --device cpu --output build/lora-cpu
+python3.12 examples/qwen35/check_lora.py build/lora-cpu --rsi-opt build/native/rsi-opt
+# 已准备环境且只暴露一张获分配的 GPU 时运行
+python examples/qwen35/verify_lora.py "$MODEL" --device cuda --output build/lora-gpu
+```
+
+`model.mlir`、`bound.mlir`、`plan.mlir`、`engine.mlir` 与 `lora.json` 在请求运行后写入。分别检查基础语义、真正绑定、计划、入口版本和逐段证据。下方的 `verify_revision.py` 仍用于无适配器的 18 轮与 36 步回归。
+
 ## 复现审查修订
 
 按下节准备环境和固定快照。先读 [RFC 0013](../../docs/rule-publication.md) 的发布判据和 [RFC 0014](../../docs/binding-evidence.md) 的实调验收矩阵。下列命令在仓库根目录执行，输出目录必须是新目录。

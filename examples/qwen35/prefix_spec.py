@@ -65,8 +65,8 @@ class Session:
         require(self.store.view(seq) is h.view, "stale history")
         return h
 
-    def open(self, seq):
-        view = self.store.open(seq)
+    def open(self, seq, *, adapter=None):
+        view = self.store.open(seq, **({"adapter": adapter} if adapter is not None else {}))
         self.ledger[seq] = History(view, (), (), None)
         return view
 
@@ -108,10 +108,19 @@ class Session:
             )
         return result
 
+    def _identity_for(self, adapter):
+        identity = self.identity()
+        if not self.model.lora:
+            require(adapter is None, "unexpected adapter")
+            return identity
+        self.store.resolve(adapter)
+        return (identity[0], (identity[1], adapter), *identity[2:])
+
     def remember(self, seq):
         h = self.current(seq)
         require(h.view.length == len(h.tokens) > 0 and sum(h.cuts) == h.view.length, "incomplete history")
-        key = (self.identity(), h.tokens, h.cuts)
+        adapter = self.store.adapter(h.view) if self.model.lora else None
+        key = (self._identity_for(adapter), h.tokens, h.cuts)
         if key in self.entries:
             return self.entries[key][0]
         if len(self.entries) == self.capacity:
@@ -128,12 +137,13 @@ class Session:
         for key in list(self.entries):
             self.evict(key)
 
-    def lookup(self, tokens, cuts):
+    def lookup(self, tokens, cuts, *, adapter=None):
+        requested = self._identity_for(adapter)
         require(all(type(n) is int and n > 0 for n in cuts) and sum(cuts) == len(tokens), "invalid cuts")
         best, hit = 0, None
         for key, (pin, prediction) in self.entries.items():
             identity, ids, parts = key
-            matches = tuple(a == b for a, b in zip(identity, self.identity(), strict=True))
+            matches = tuple(a == b for a, b in zip(identity, requested, strict=True))
             compatible = self.rules.compatible(*matches)
             prefix = len(ids) if tuple(tokens[: len(ids)]) == ids else 0
             exact = tuple(cuts[: len(parts)]) == parts
@@ -147,12 +157,12 @@ class Session:
                 best, hit = len(ids), (key, pin, prediction)
         return hit
 
-    def branch(self, seq, tokens, cuts):
-        hit = self.lookup(tokens, cuts)
+    def branch(self, seq, tokens, cuts, *, adapter=None):
+        hit = self.lookup(tokens, cuts, adapter=adapter)
         if not hit:
-            return self.open(seq), tuple(tokens)
+            return self.open(seq, adapter=adapter), tuple(tokens)
         (_, ids, parts), pin, prediction = hit
-        view = self.store.open(seq, pin=pin)
+        view = self.store.open(seq, pin=pin, **({"adapter": adapter} if adapter is not None else {}))
         self.ledger[seq] = History(view, ids, parts, prediction)
         return view, tuple(tokens[len(ids) :])
 

@@ -1,5 +1,7 @@
 # RFC 0006 · Model IR v1 与 Qwen3.5 文本导入
 
+下文为保留的 `packed_extend@1`。显式开启 [RFC 0016](multi-lora.md) 的 `@2` 时，末尾追加段选择向量与有效上投影矩阵表，并保持分段归一化。`@1` 的签名与旧绑定继续可用。
+
 [RFC 0014](binding-evidence.md) 补充导入时的配置冻结、权重代际、状态模式与计划副本。本文示例仍为未特化的模型入口。
 
 **规范草案，有可执行实现**　[Issue #5](https://github.com/jiweibo/RSInfra/issues/5) · [Engine IR](engine-ir.md) · [State IR](state-ir.md) · [一步协议](model-state-engine-ir.md) · [编译与实现绑定](mlir-model-compiler.md) · [HF 导入契约](hf-import.md)

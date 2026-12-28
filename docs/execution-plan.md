@@ -1,5 +1,7 @@
 # RFC 0011 · Execution Plan IR 的绑定、寿命和重放条件
 
+[RFC 0015](core-contracts.md) 直接检查事件依赖。[RFC 0016](multi-lora.md) 的动态参数实现使用独立的契约和 eager 绑定，禁止复用这里的单行 Graph 轨迹。
+
 关于 v1 的站点检查，下文保留初版设计。[RFC 0014](binding-evidence.md) 已将第 0 层 MLP 的 Registry 选择接入特化后的实际派发，新增真实返回和候选产物核对。七段 Graph 依旧只作轨迹验证。
 
 **P1 规范、可执行守卫与轨迹参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [公共接口和页布局](storage.md) · [轮次表](scheduling.md) · [实现选择](mlir-model-compiler.md) · [原有单行 Graph](qwen35-decode.md) · [缓存与推测验收](prefix-spec.md)
