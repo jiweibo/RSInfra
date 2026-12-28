@@ -10,7 +10,7 @@ from time import perf_counter_ns
 import model_ir
 import native
 import torch
-from decay_ir import SHAPE, STATE, variants
+from decay_ir import DECODE_ROWS, SHAPE, STATE, decode_key, variants
 from framework import Implementation, Registry, link, resolve, tagged_request
 from iree.compiler import ir
 from iree.compiler.tools.binaries import CompilerToolError
@@ -75,7 +75,7 @@ def programs(text, device, candidate_id=FUSED):
     )
 
     def register(name, contract, site, symbol, src, kind="native"):
-        registry.register(Implementation(name, contract, site, symbol, src, kind, device, frozenset({1})))
+        registry.register(Implementation(name, contract, site, symbol, src, kind, device, DECODE_ROWS))
 
     register(SPLIT, CONTRACT, SITE, "update_readout", decomposed, "decompose")
     register("torch.outer", "qwen35.outer@1", SITE + ".outer", "outer", "module {" + decl_outer + "}")
@@ -236,8 +236,9 @@ def bind(runner, text, run=None, collect=None):
         if reason:
             counts["fallback_" + reason] += 1
             return split(*args)
+        output = run(*args)
         counts[implementation] += 1
-        return run(*args)
+        return output
 
     def outer(key, change):
         counts[SPLIT] += 1
@@ -268,9 +269,10 @@ def bind(runner, text, run=None, collect=None):
                 return split(*args)
 
             model.adapters[implementation] = observe
+        rows = decode_key(module)
         execute = lower(module, "extend", model.adapters)
-    model.dispatch[1] = execute, runner.dispatch.get(1, runner.dispatch[None])[1]
-    model.bound[1] = text
+    model.dispatch[rows] = execute, runner.dispatch.get(rows, runner.dispatch[None])[1]
+    model.bound[rows] = text
     return model
 
 

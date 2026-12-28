@@ -6,17 +6,23 @@
 
 import argparse
 import json
+import sys
+from collections import Counter
+from contextlib import contextmanager
 from copy import deepcopy
 from itertools import pairwise
 from pathlib import Path
 
+import native
 import torch
 from engine_ir import Engine
 from hf_import import REVISION
+from packed_binding import DEFAULT, UP_FIRST, up_first
 from packed_model import Frame
 from paged import PagedStore
 from plan import Plan
 from prefix_spec import Session
+from rules import MLIR
 from verify import check
 from verify_engine import Audit, audit_entry, canonical, compare, compare_slots, hf_slots
 
@@ -25,16 +31,59 @@ def device_ids(ids, model):
     return torch.tensor([ids], device=model.device, dtype=torch.int64)
 
 
+@contextmanager
+def observe_returns():
+    # Separate oracle for Python eager calls. No tracing claims about device-side graph replay.
+    returned = Counter()
+    codes = {native.mlp.__code__: DEFAULT, up_first.__code__: UP_FIRST}
+
+    def watch(frame, event, value):
+        if event == "return" and frame.f_code in codes and isinstance(value, torch.Tensor):
+            returned[codes[frame.f_code]] += 1
+
+    old = sys.getprofile()
+    try:
+        sys.setprofile(watch)
+        yield returned
+    finally:
+        sys.setprofile(old)
+
+
 @torch.inference_mode()
-def run(path, device, directory):
+def run(path, device, directory, implementation=DEFAULT, replay=None):
+    from check_flow import audit as check_evidence
+
+    if replay is not None:
+        previous = check_evidence(replay)
+        check(
+            previous["implementation"] == implementation and previous["device"] == device,
+            "incompatible replay",
+        )
     audit = Audit(path, device)
     model = audit.model
     db = PagedStore(model, 13)
     audit.store = db
     engine = Engine(model, store=db)
-    plan = Plan(engine)
+    source = (
+        (MLIR / "plan.mlir").read_text().replace('rsi.impl = "torch.mlp"', f'rsi.impl = "{implementation}"')
+    )
+    plan = Plan(engine, text=source)
     plan.capture_trace(1, 2)
     session = Session(plan)
+    observations = []
+    execute = plan.step
+
+    def measured(*args, **kwargs):
+        with observe_returns() as calls:
+            result = execute(*args, **kwargs)
+        check(
+            calls == Counter({DEFAULT: 23}) + Counter({implementation: 1}),
+            "actual eager returns differ from plan",
+        )
+        observations.append(dict(calls))
+        return result
+
+    plan.step = measured
     s = session.scheduler
     checks = []
 
@@ -144,6 +193,11 @@ def run(path, device, directory):
         "guards",
     )
     summary = {
+        "format": "rsinfra.flow.v2",
+        "implementation": implementation,
+        "artifact": plan.bound.artifact,
+        "bound": plan.bound.digest,
+        "generation": model.generation,
         "revision": REVISION,
         "device": device,
         "model": model.digest,
@@ -167,11 +221,14 @@ def run(path, device, directory):
     ):
         (directory / f"{name}.mlir").write_text(rules.text)
     (directory / "model.mlir").write_text(model.text)
+    (directory / "binding.mlir").write_text(plan.selected.source)
+    (directory / "bound.mlir").write_text(plan.bound.text)
     (directory / "flow.json").write_text(
         json.dumps(
             {
                 **summary,
                 "timeline": s.rounds,
+                "observed_returns": observations,
                 "checks": checks,
                 "events": db.events,
                 "traces": plan.traces,
@@ -180,6 +237,13 @@ def run(path, device, directory):
         )
         + "\n"
     )
+    check_evidence(directory)
+    if replay is not None:
+        check(
+            json.loads((directory / "flow.json").read_text())
+            == json.loads((replay / "flow.json").read_text()),
+            "execution evidence changed on replay",
+        )
     print(json.dumps(summary), flush=True)
 
 
@@ -188,6 +252,8 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--implementation", choices=(DEFAULT, UP_FIRST), default=DEFAULT)
+    parser.add_argument("--replay", type=Path)
     args = parser.parse_args()
     torch.set_num_threads(4)
-    run(args.model, args.device, args.output)
+    run(args.model, args.device, args.output, args.implementation, args.replay)

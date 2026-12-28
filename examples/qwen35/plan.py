@@ -1,10 +1,12 @@
 """RFC 0011. Plan binding and Graph trace validation. Real model launches are always eager."""
 
 from dataclasses import dataclass
+from functools import partial
 
 from engine_ir import Engine
-from framework import Implementation, Registry, Request
+from framework import Registry, Request
 from iree.compiler import ir
+from packed_binding import CATALOG, DEFAULT, build, catalog
 from packed_model import require
 from rules import LIMIT, Rules
 
@@ -44,7 +46,7 @@ def verify_memory(regions):
     return max(end for _, end, _, _ in live)
 
 
-def bind_plan(text, model, registry=None):
+def bind_plan(text, model, registry: Registry | None = None):
     with ir.Context():
         module = ir.Module.parse(text)
         module.operation.verify()
@@ -98,22 +100,14 @@ def bind_plan(text, model, registry=None):
         require(len(matches) == 1 and matches[0].attributes["callee"].value == symbol, "unknown model site")
         decl = symbols[symbol]
         require(
-            decl.attributes["rsi.contract"].value == contract and decl.attributes["rsi.impl"].value == impl,
+            decl.attributes["rsi.contract"].value == contract
+            and decl.attributes["rsi.impl"].value == DEFAULT
+            and impl in CATALOG,
             "model binding mismatch",
         )
         target = "torch-" + model.device.type
         if registry is None:
-            registry = Registry(
-                Implementation(
-                    "torch.mlp",
-                    "qwen35.packed.mlp@1",
-                    "decoder.layers[0].mlp",
-                    "mlp",
-                    str(decl),
-                    kind="native",
-                    target=target,
-                )
-            )
+            registry = catalog(model)
         return (
             registry,
             (contract, site, symbol, target, impl),
@@ -140,8 +134,12 @@ class Plan:
         self.registry, self.binding, self.bridges, self.scratch_bytes, self.events = bind_plan(
             self.rules.text, self.model, registry
         )
+        entry = self.registry.items.get(self.binding[-1])
+        require(entry is not None, "unavailable implementation")
+        rows = min(entry.rows) if entry.rows else 1
+        self.selected = self._match(rows)
+        self.bound = build(self.model, self.selected, rows)
         self.version = self._version()
-        self.selected = self._match(1)
         self.capture = None
         self.traces = []
 
@@ -165,6 +163,11 @@ class Plan:
             self.model._execute,
             self.engine._run,
             self.model.device,
+            self.model.generation,
+            self.store.layout,
+            self.binding,
+            self.bound,
+            self.selected,
         )
 
     def _bases(self):
@@ -179,13 +182,19 @@ class Plan:
         )
         self.capture = Capture((table_base, workspace_base, *self._bases()), generation, ready)
 
-    def choose(self, t, b, r, end, *, table_base=1, workspace_base=2, generation=1, layout_ok=True):
+    def validate(self):
+        self.model.check_identity()
+        self.store.validate_layout()
         require(
             self.engine.model is self.model
             and self.engine.store is self.store
-            and self._version() == self.version,
+            and self._version() == self.version
+            and self.registry.items.get(self.selected.id) == self.selected,
             "stale plan, rebind before dispatch",
         )
+
+    def choose(self, t, b, r, end, *, table_base=1, workspace_base=2, generation=1, layout_ok=True):
+        self.validate()
         require(self._match(t) == self.selected, "implementation changed")
         handle = self.capture
         stable = handle is not None and handle.bases == (table_base, workspace_base, *self._bases())
@@ -216,6 +225,8 @@ class Plan:
             "guard": mode,
             "backend": "torch-eager",
             "impl": self.selected.id,
+            "bound": self.bound.digest,
+            "returns": [],
             "events": [],
             "graph_trace": [],
         }
@@ -226,8 +237,20 @@ class Plan:
             trace["graph_trace"].append(f"segment.{len(self.bridges)}")
         # The trace describes the plan. Engine.step owns the actual effects and completion fence.
         before = self.model.calls
+
+        def checked_decision(item, scores):
+            result = item.view.length + len(item.tokens) if decide is None else decide(item, scores)
+            # A callback may invalidate a binding after scatter. No stale publish or implicit retry.
+            self.validate()
+            return result
+
         try:
-            output = self.engine.step(work, readouts, decide=decide)
+            output = self.engine.step(
+                work,
+                readouts,
+                decide=checked_decision,
+                _bound=partial(self.bound.execute, trace["returns"]),
+            )
         except Exception:
             trace["events"].append("abort")
             raise

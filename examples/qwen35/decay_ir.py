@@ -4,6 +4,21 @@ import model_ir
 from framework import Implementation, Registry, link, resolve, tagged_request
 from iree.compiler import ir
 
+DECODE_ROWS = frozenset({1})
+
+
+def decode_key(module):
+    fn = ir.SymbolTable(module.operation)["linear_attention"]
+    attrs = fn.attributes
+    if (
+        "rsi.rows" not in attrs
+        or str(attrs["rsi.rows"].type) != "i64"
+        or attrs["rsi.rows"].value not in DECODE_ROWS
+    ):
+        raise ValueError("inconsistent decode row domain")
+    return attrs["rsi.rows"].value
+
+
 SITE = "decoder.layers[*].linear_attention.state_decay"
 CONTRACT = "qwen35.state_decay_fp32@1"
 SYMBOL = "decay"
@@ -42,7 +57,7 @@ def variants(text):
       func.func private @decode_finish{finish}
           attributes {{rsi.contract = "qwen35.decode_finish@1", rsi.impl = "torch.finish", rsi.native}}
       func.func private @linear_attention({args}) -> {outputs}
-          attributes {{rsi.contract = "qwen35.linear_attention@1", rsi.rows = 1 : i64}} {{
+          attributes {{rsi.contract = "qwen35.linear_attention@1", rsi.rows = {next(iter(DECODE_ROWS))} : i64}} {{
         %q, %k, %v, %beta, %scale, %history = func.call @decode_project(
             %x, %conv, %qkv, %kernel, %wa, %wb, %rate, %bias) {{rsi.site = "project"}} : {prepare}
         %decayed = func.call @decay(%prior, %scale) {{rsi.site = "state_decay"}} : {SIGNATURE}
@@ -62,7 +77,7 @@ def variants(text):
                 "module {" + DECL + "}",
                 kind="native",
                 target=model_ir.TARGET,
-                rows=frozenset({1}),
+                rows=DECODE_ROWS,
             )
         )
     (call,) = [

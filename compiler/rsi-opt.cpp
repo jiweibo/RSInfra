@@ -197,6 +197,27 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     return fn.emitError("expected a non-empty rsi.contract");
   if (contract == "state.pair@1" || contract == "qwen35.stage@1")
     return verifyStage(fn, contract == "qwen35.stage@1");
+  if (contract == "qwen35.linear_attention@1" && !fn.isExternal()) {
+    // This expansion explicitly extracts one row in decode_project. The
+    // original unexpanded import still permits multi-token prefill.
+    auto rows = fn->getAttrOfType<IntegerAttr>("rsi.rows");
+    if (!rows || !rows.getType().isInteger(64) || rows.getInt() != 1)
+      return fn.emitError("expected one-row decode expansion");
+  }
+  if (fn->hasAttr("rsi.selected_site")) {
+    auto rows = fn->getAttrOfType<DenseI64ArrayAttr>("rsi.rows");
+    if (!fn.isExternal() || !fn->hasAttr("rsi.native") || !rows ||
+        tag(fn, "rsi.selected_site").empty() || tag(fn, "rsi.impl").empty() ||
+        tag(fn, "rsi.target").empty() || tag(fn, "rsi.artifact").size() != 64 ||
+        contract != "qwen35.packed.mlp@1")
+      return fn.emitError("incomplete packed binding");
+    int64_t last = 0;
+    for (int64_t row : rows.asArrayRef()) {
+      if (row <= last || row >= (int64_t{1} << 31))
+        return fn.emitError("invalid packed row domain");
+      last = row;
+    }
+  }
   if (contract == "nn.silu_mul@1") {
     auto isMatrix = [](Type t, int64_t width) {
       auto m = dyn_cast<RankedTensorType>(t);
@@ -233,6 +254,11 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     if (auto call = dyn_cast<func::CallOp>(op)) {
       auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
           call, call.getCalleeAttr());
+      if (callee && callee->hasAttr("rsi.selected_site") &&
+          tag(callee, "rsi.selected_site") != site) {
+        op->emitError("specialized implementation at wrong site");
+        return WalkResult::interrupt();
+      }
       if (!callee || tag(callee, "rsi.contract").empty()) {
         call.emitOpError("tagged calls require a contracted callee");
         return WalkResult::interrupt();

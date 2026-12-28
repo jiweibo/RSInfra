@@ -4,11 +4,13 @@ from dataclasses import dataclass, replace
 
 from engine_ir import Work
 from packed_model import require
-from paged import PAGE
 from rules import Rules
 
 SCHEDULE = {
-    "grant": ("schedule.grant@1", "(index, index, index, index, index, i1, i1) -> (index, index, i1, i1)"),
+    "grant": (
+        "schedule.grant@2",
+        "(index, index, index, index, index, index, i1, i1) -> (index, index, i1, i1)",
+    ),
     "read_count": ("schedule.read_count@1", "(index, index, i1, i1) -> index"),
 }
 
@@ -81,7 +83,14 @@ class Scheduler:
             atomic = entry.kind != "prefill"
             busy = view.seq in self.store._busy
             q, pages, limited, short = self.rules.grant(
-                len(ids), left, self.cap, free, view.length % PAGE, atomic, busy
+                len(ids),
+                left,
+                self.cap,
+                free,
+                view.length % self.store.page_rows,
+                self.store.page_rows,
+                atomic,
+                busy,
             )
             # The trusted checker enforces legality independently of the proposal policy.
             require(

@@ -1,11 +1,10 @@
 // RFC 0010. One eligible queue item. Counters count target rows and bundles of 12 KV pages.
 module {
   func.func @grant(%left: index, %remaining: index, %cap: index, %free: index,
-                   %tail: index, %atomic: i1, %busy: i1) -> (index, index, i1, i1)
-                   attributes {rsi.contract = "schedule.grant@1"} {
+                   %tail: index, %page_rows: index, %atomic: i1, %busy: i1) -> (index, index, i1, i1)
+                   attributes {rsi.contract = "schedule.grant@2"} {
     %zero = arith.constant 0 : index
-    %four = arith.constant 4 : index
-    %slots = arith.muli %free, %four : index
+    %slots = arith.muli %free, %page_rows : index
     %reserved = arith.minui %slots, %tail : index
     %room = arith.subi %slots, %reserved : index
     %want = arith.minui %left, %cap : index
@@ -16,7 +15,7 @@ module {
     %skip = arith.ori %blocked, %busy : i1
     %q = arith.select %skip, %zero, %fit : index
     %changed = arith.addi %tail, %q : index
-    %cost = arith.ceildivui %changed, %four : index
+    %cost = arith.ceildivui %changed, %page_rows : index
     %empty = arith.cmpi eq, %q, %zero : index
     %pages = arith.select %empty, %zero, %cost : index
     %row_limited = arith.cmpi ult, %budgeted, %left : index

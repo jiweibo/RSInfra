@@ -50,10 +50,10 @@ class Session:
             self.pending = self.ticket = None
 
     def identity(self):
-        # Borrowed weights are immutable in this model generation. Include their object identities.
+        self.plan.validate()
         return (
             self.model.digest,
-            tuple(id(t) for t in self.model.weights),
+            (self.model.generation, tuple(id(t) for t in self.model.weights)),
             "text.zero-based.causal",
             self.store.rules.digest,
             "qwen35.stage@1",

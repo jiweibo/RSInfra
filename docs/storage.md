@@ -1,5 +1,7 @@
 # RFC 0009 · 状态存储与 Lowering
 
+[RFC 0014](binding-evidence.md) 将下文默认宽度 4 与 KV 顺序改为 `storage.layout@1` 实际声明，并验证宽度 8 和 VK 排列。此文的推演保留默认布局。
+
 **P0 规范与可执行参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [调度和逐轮表](scheduling.md) · [模型](model-ir.md) · [状态组](state-ir.md) · [一步执行](engine-ir.md) · [缓存与推测验收](prefix-spec.md)
 
 ## 1. 四层接口和共同词汇

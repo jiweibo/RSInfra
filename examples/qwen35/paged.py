@@ -8,9 +8,9 @@ from packed_model import require
 from rules import LIMIT, Rules
 from state_ir import Batch, Store, View
 
-PAGE = 4
 TRANSFER = "(memref<?xindex>, index, index, memref<?xbf16>, memref<?xbf16>) -> ()"
 STORAGE = {
+    "page_rows": ("storage.layout@1", "() -> index"),
     "reserve": ("storage.reserve@1", "(index, index) -> (index, index)"),
     "scatter": ("storage.scatter@1", TRANSFER),
     "gather": ("storage.gather@1", TRANSFER),
@@ -35,16 +35,19 @@ class PagedStore(Store):
     def __init__(self, model, pages, *, text=None):
         super().__init__(model)
         self.rules = Rules("storage.mlir", STORAGE, text=text)
+        self.page_rows = self.rules.page_rows()
+        self.bank_order = self.rules.bank_order
+        self.kv = tuple(i for i, slot in enumerate(model.schema) if slot.mode == "append")
+        if self.bank_order == "vk":
+            self.kv = tuple(i ^ 1 for i in self.kv)
         self.width = model.c.num_key_value_heads * model.c.head_dim
-        self.kv = tuple(
-            i for i in range(len(self._empty)) if model.c.layer_types[i // 2] == "full_attention"
-        )
+        self.layout = (self.page_rows, self.bank_order, self.width, self.kv)
         require(
-            type(pages) is int and 0 < pages <= LIMIT // (PAGE * self.width * 2 * len(self.kv)),
+            type(pages) is int and 0 < pages <= LIMIT // (self.page_rows * self.width * 2 * len(self.kv)),
             "pool capacity",
         )
         self.pool = torch.empty(
-            (len(self.kv), pages, PAGE, self.width), dtype=torch.bfloat16, device=model.device
+            (len(self.kv), pages, self.page_rows, self.width), dtype=torch.bfloat16, device=model.device
         )
         self.refs = [0] * pages
         self.generation = [0] * pages
@@ -52,6 +55,18 @@ class PagedStore(Store):
         self._pins = {}
         self._epochs = {}
         self.on_invalidate = None
+
+    def validate_layout(self):
+        require(
+            self.layout == (self.page_rows, self.bank_order, self.width, self.kv)
+            and self.page_rows == self.rules.page_rows()
+            and self.bank_order == self.rules.bank_order
+            and self.pool.shape == (len(self.kv), len(self.refs), self.page_rows, self.width)
+            and self.pool.dtype == torch.bfloat16
+            and self.pool.device == self.model.device
+            and self.pool.is_contiguous(),
+            "storage layout mismatch",
+        )
 
     @property
     def free(self):
@@ -64,9 +79,12 @@ class PagedStore(Store):
             and 0 <= length < length + rows <= self.model.c.max_position_embeddings,
             "capacity",
         )
+        self.validate_layout()
         tail, count = self.rules.reserve(length, rows)
         require(
-            tail == length % PAGE and count == (tail + rows + PAGE - 1) // PAGE, "incompatible page rule"
+            tail == length % self.page_rows
+            and count == (tail + rows + self.page_rows - 1) // self.page_rows,
+            "incompatible page rule",
         )
         return count
 
@@ -146,12 +164,13 @@ class PagedStore(Store):
         return new
 
     def _transfer(self, table, start, end, values, *, private=None):
-        require(0 <= start <= end <= len(table) * PAGE, "outside page table")
+        self.validate_layout()
+        require(0 <= start <= end <= len(table) * self.page_rows, "outside page table")
         ids = tuple(self._validate(p) for p in table)
         require(len(set(ids)) == len(ids), "aliased physical pages")
         write = private is not None
         if write:
-            for page in table[start // PAGE : (end + PAGE - 1) // PAGE]:
+            for page in table[start // self.page_rows : (end + self.page_rows - 1) // self.page_rows]:
                 require(page in private and self.refs[page.number] == 1, "no exclusive write lease")
         for bank, index in enumerate(self.kv):
             pool = self.pool[bank].view(-1)
@@ -192,11 +211,11 @@ class PagedBatch(Batch):
         for handle in handles:
             view, end, values = self._deltas[handle]
             base = Store._values(st, view)
-            whole = view.length // PAGE
+            whole = view.length // st.page_rows
             private = self.private[view]
             table = base.table[:whole] + private
             # Copy the committed portion of a partial tail too. No in-place published writes.
-            st._transfer(table, whole * PAGE, end, values, private=private)
+            st._transfer(table, whole * st.page_rows, end, values, private=private)
             fixed = tuple(None if i in st.kv else t for i, t in enumerate(values))
             self._deltas[handle] = view, end, Image(table, fixed)
             st.events.append(("stage", view.seq, view.length, end, [p.number for p in private]))
@@ -211,7 +230,7 @@ class PagedBatch(Batch):
         if updated:
             # Whole pages retain their original reference. The old partial tail loses one owner.
             del self.private[view]
-            st._ref(previous.table[view.length // PAGE :], -1)
+            st._ref(previous.table[view.length // st.page_rows :], -1)
         st.events.append(("commit" if updated else "discard", view.seq, keep_until))
         return updated
 

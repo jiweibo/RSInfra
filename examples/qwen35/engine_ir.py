@@ -131,7 +131,7 @@ class Engine:
             value = result[0] if isinstance(result, tuple) else result
             self._record["sites"].append((site, tuple(inputs[0].shape), tuple(value.shape)))
 
-        scores, pending = batch.extend(trace=trace)
+        scores, pending = batch.extend(trace=trace, execute=self._bound)
         return scores, self._put((batch, pending))
 
     def _stage(self, writes):
@@ -178,7 +178,7 @@ class Engine:
         return self._put(outputs)
 
     @torch.inference_mode()
-    def step(self, work, readouts, *, decide=None):
+    def step(self, work, readouts, *, decide=None, _bound=None):
         """Return logits per published sequence in its readout order. None from decide means discard."""
         require(self._scope is None, "reentrant step")
         items = tuple(work)
@@ -196,6 +196,7 @@ class Engine:
         self.history.append(self._record)
         self._objects = []
         self._decide = decide
+        self._bound = _bound
         try:
             with ExitStack() as scope:
                 self._scope = scope
@@ -208,4 +209,4 @@ class Engine:
         finally:
             self._record["calls"] = self.model.calls - first
             self._objects.clear()
-            self._scope = self._decide = None
+            self._scope = self._decide = self._bound = None

@@ -17,16 +17,19 @@ from packed_model import check_slots, require, slot_specs
 def stage_module(c):
     """Emit the storage boundary for rsi-opt. The IREE wheel has no RSI dialect."""
     args, body, results, types = ["%segments: tensor<?xi32>"], [], [], []
-    for i, kind in enumerate(c.layer_types):
+    schema = model_ir.schema(c)
+    for i in range(len(c.layer_types)):
         group = f"layer{i}"
         names = [f"%x{i}", f"%y{i}", f"%v{i}", f"%w{i}"]
-        pair = model_ir.state_types(c, kind, packed=True)
-        roles = model_ir.roles(kind)
+        slots = schema[2 * i : 2 * i + 2]
+        pair = [slot.type(True) for slot in slots]
+        roles = [slot.role for slot in slots]
         for name, ty, role in zip(names[:2], pair, roles, strict=True):
             args.append(f'{name}: {ty} {{rsi.state = "{group}.{role}"}}')
         view, lease, delta = [f'!rsi.{t}<"{group}">' for t in ("view", "lease", "delta")]
         args.extend([f"{names[2]}: {view}", f"{names[3]}: {lease}"])
-        mode = "append" if kind == "full_attention" else "replace"
+        mode = slots[0].mode
+        require(mode == slots[1].mode, "inconsistent state pair")
         operands = ", ".join(["%segments", *names])
         signature = ", ".join(["tensor<?xi32>", *pair, view, lease])
         body.append(
@@ -145,14 +148,16 @@ class Batch:
             self._active, self._used = False, True
             self.store._busy.difference_update(self._names)
 
-    def extend(self, *, trace=None):
+    def extend(self, *, trace=None, execute=None):
         require(self._active and not self._used, "missing or consumed lease")
         for view in self.views:
             self.store._values(view)
         self._used = True
         # cat always creates private input storage, including for a single sequence.
         self._inputs = tuple(torch.cat(values, 0) for values in zip(*self._bases, strict=True))
-        scores, self._pending = self.store.model.extend(self.frame, self._inputs, trace=trace)
+        scores, self._pending = self.store.model.extend(
+            self.frame, self._inputs, trace=trace, **({} if execute is None else {"execute": execute})
+        )
         return scores, self._pending
 
     def stage(self, pending):
@@ -171,7 +176,7 @@ class Batch:
         for i, (view, (l, r)) in enumerate(zip(self.views, pairwise(self.frame.segments), strict=True)):
             values = []
             for j, (old, new) in enumerate(zip(self._bases[i], pending, strict=True)):
-                if model.c.layer_types[j // 2] == "full_attention":
+                if model.schema[j].mode == "append":
                     values.append(torch.cat((old, new[l:r]), dim=0))
                 else:
                     values.append(new[i : i + 1].clone())

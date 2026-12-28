@@ -1,5 +1,7 @@
 # RFC 0013 · 规则位宽、试算验收与取消的发布边界
 
+[RFC 0014](binding-evidence.md) 继续核对状态投影、模型配置、执行站点及重放证据。
+
 **P0，修订已实现**　[Issue #11](https://github.com/jiweibo/RSInfra/issues/11) · [冻结评审附录 B](ir-architecture-review.md#b--等价改写错误规则和取消) · [连续调度](scheduling.md) · [前缀与推测](prefix-spec.md) · [一步执行](engine-ir.md)
 
 ## 1. 适用版本和问题

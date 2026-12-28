@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate, pairwise
 from pathlib import Path
+from types import MappingProxyType
 
 import model_ir
 import native
@@ -139,14 +140,31 @@ def verify_model(c, module):
     (x,) = call("embed", "embedding", [args[0], embedding], [hidden])
     trig = call("rope", "text_positions", [args[1]], [tensor("?", c.rotary_dim)] * 2)
     outputs = []
+    schema = model_ir.schema(c)
     for i, kind in enumerate(c.layer_types):
         prefix, site = f"layers.{i}.", f"decoder.layers[{i}]."
         (norm,) = call("rms", site + "input_norm", [x, w[prefix + "input_layernorm.weight"]], [hidden])
         kv = kind == "full_attention"
         group = prefix + ("self_attn." if kv else "linear_attn.")
         state = args[offset + 2 * i : offset + 2 * i + 2]
-        types = model_ir.state_types(c, kind, packed=True)
-        for j, role in enumerate(model_ir.roles(kind)):
+        types = [s.type(True) for s in schema[i * 2 : i * 2 + 2]]
+        # Independent family constraints, not derived by suffix matching.
+        expected = (
+            (tensor("?", c.num_key_value_heads, c.head_dim),) * 2
+            if kv
+            else (
+                tensor("?", c.conv_width, c.linear_conv_kernel_dim),
+                tensor(
+                    "?",
+                    c.linear_num_value_heads,
+                    c.linear_key_head_dim,
+                    c.linear_value_head_dim,
+                    dtype="f32",
+                ),
+            )
+        )
+        require(tuple(types) == expected, "incompatible state shape")
+        for j, role in enumerate(("k", "v") if kv else ("conv", "recurrent")):
             slot = i * 2 + j
             tag = fn.res_attrs[1 + slot]
             require(
@@ -194,16 +212,11 @@ def mix(c, full, x, segments, past_splits, first, second, *params):
 
 
 def slot_specs(c, batch, rows):
-    for kind in c.layer_types:
-        if kind == "full_attention":
-            for _ in range(2):
-                yield (rows, c.num_key_value_heads, c.head_dim), torch.bfloat16
-        else:
-            yield (batch, c.conv_width, c.linear_conv_kernel_dim), torch.bfloat16
-            yield (
-                (batch, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim),
-                torch.float32,
-            )
+    for slot in model_ir.schema(c):
+        yield (
+            (rows if slot.mode == "append" else batch, *slot.tail),
+            {"bf16": torch.bfloat16, "f32": torch.float32}[slot.dtype],
+        )
 
 
 def check_slots(c, device, values, batch, rows):
@@ -211,9 +224,35 @@ def check_slots(c, device, values, batch, rows):
         require(s.shape == shape and s.dtype == dtype and s.device == device, f"invalid slot {i}")
 
 
+def freeze(value):
+    if isinstance(value, dict):
+        return MappingProxyType({k: freeze(v) for k, v in value.items()})
+    if isinstance(value, (tuple, list)):
+        return tuple(map(freeze, value))
+    require(value is None or type(value) in (int, float, str, bool), "unsupported config object")
+    return value
+
+
+@dataclass(frozen=True)
+class Config:
+    fields: object
+
+    def __getattr__(self, name):
+        if name not in self.fields:
+            raise AttributeError(name)
+        return self.fields[name]
+
+
+def frozen_config(c):
+    return c if isinstance(c, Config) else Config(freeze(vars(c)))
+
+
 class PackedModel:
-    def __init__(self, c, weights):
-        self.c = c
+    def __init__(self, c, weights, *, generation=1):
+        require(type(generation) is int and generation > 0, "invalid generation")
+        self.generation = generation
+        self.c = c = frozen_config(c)
+        self.schema = model_ir.schema(c)
         self.device = weights["embed_tokens.weight"].device
         expected = specs(c)
         require(weights.keys() == expected.keys(), "weight set mismatch")
@@ -227,6 +266,7 @@ class PackedModel:
                 f"invalid weight layout {key}",
             )
         self.weights = tuple(weights[k] for k in expected)
+        self._identity = self.identity()
         self.text = model_ir.program(c, packed=True)
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {
@@ -239,20 +279,34 @@ class PackedModel:
             "torch.select": lambda x, idx: x.index_select(0, idx),
             "torch.head": F.linear,
         }
+        self.adapters = MappingProxyType(adapters)
         with ir.Context():
             module = ir.Module.parse(self.text)
             verify_model(c, module)
             self._execute = lower(module, "extend", adapters)
         self.calls = 0
 
+    def identity(self):
+        # Inference tensors have no version counter. Their loader must own an immutable generation.
+        return (
+            self.generation,
+            self.c,
+            self.schema,
+            tuple((id(w), w.data_ptr(), None if w.is_inference() else w._version) for w in self.weights),
+        )
+
+    def check_identity(self):
+        require(self.identity() == self._identity, "stale model or weight generation")
+
     @torch.inference_mode()
-    def extend(self, frame, states, *, trace=None):
+    def extend(self, frame, states, *, trace=None, execute=None):
+        self.check_identity()
         frame.validate(self.c)
         batch = len(frame.segments) - 1
         check_slots(self.c, self.device, states, batch, frame.past_splits[-1])
         # Segment metadata remains on the host. No device-to-host index readback.
         self.calls += 1
-        scores, *pending = self._execute(
+        scores, *pending = (self._execute if execute is None else execute)(
             torch.tensor(frame.tokens, dtype=torch.int64, device=self.device),
             torch.tensor(frame.positions, dtype=torch.int64, device=self.device),
             torch.tensor(frame.segments, dtype=torch.int32, device="cpu"),

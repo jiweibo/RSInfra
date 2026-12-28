@@ -34,7 +34,7 @@ CONTRACT = {
     "signature": fusion.SIGNATURE,
     "device": "cpu",
     "mode": "eager",
-    "rows": 1,
+    "rows": next(iter(fusion.DECODE_ROWS)),
     "dtype": "float32",
     "alignment": 64,
     "layout": "contiguous",

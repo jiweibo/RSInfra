@@ -25,6 +25,11 @@ def run(module, diagnostic=None):
 
 
 if __name__ == "__main__":
+    decode = """module { func.func @expanded() attributes {
+      rsi.contract = "qwen35.linear_attention@1", rsi.rows = 1 : i64} { return } }"""
+    run(decode)
+    run(decode.replace("1 : i64", "2 : i64"), "one-row decode expansion")
+    run(decode.replace("1 : i64", "1 : i32"), "one-row decode expansion")
     pair = (FIXTURES / "stage-pair.mlir").read_text()
     if "rsi.stage_pair" not in run(run(pair)):
         raise AssertionError("staged write was lost")

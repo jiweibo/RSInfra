@@ -97,7 +97,7 @@ def copy_row(src, dst):
     dst.copy_(src)
 
 
-def bind(module, name, stack=()):
+def bind(module, name, stack=(), *, page_rows=None):
     """Compile verified SSA operand numbers once, inlining direct calls via closures."""
     require(name not in stack, "recursive rule")
     fn = ir.SymbolTable(module.operation)[name]
@@ -123,7 +123,7 @@ def bind(module, name, stack=()):
         ty = None if not op.results or code == "memref.subview" else scalar(str(op.results[0].type))
         if code == "func.call":
             target = op.attributes["callee"].value
-            impl = bind(module, target, (*stack, name))
+            impl = bind(module, target, (*stack, name), page_rows=page_rows)
         elif code == "arith.constant":
             value = bits(op.attributes["value"].value, ty)
 
@@ -163,7 +163,8 @@ def bind(module, name, stack=()):
                     source is row
                     and target.untyped_storage().data_ptr() == pool.untyped_storage().data_ptr()
                     and target.storage_offset()
-                    == pool.storage_offset() + (table[pos // 4] * 4 + pos % 4) * width,
+                    == pool.storage_offset()
+                    + (table[pos // page_rows] * page_rows + pos % page_rows) * width,
                     "illegal page address or effect",
                 )
                 copies += 1
@@ -186,10 +187,23 @@ class Rules:
             m = ir.Module.parse(self.text)
             m.operation.verify()
             table = ir.SymbolTable(m.operation)
+            page_rows = None
+            if "page_rows" in contracts:
+                layout = table["page_rows"]
+                require(
+                    str(layout.type) == "() -> index" and "rsi.bank_order" in layout.attributes,
+                    "invalid layout",
+                )
+                self.bank_order = layout.attributes["rsi.bank_order"].value
+                page_rows = bind(m, "page_rows")()
+                require(
+                    1 <= page_rows <= 2**31 - 1 and self.bank_order in ("kv", "vk"),
+                    "unsupported storage layout",
+                )
             for name, (contract, signature) in contracts.items():
                 fn = table[name]
                 require(
                     fn.attributes["rsi.contract"].value == contract and str(fn.type) == signature,
                     f"rule ABI mismatch at {name}",
                 )
-                setattr(self, name, bind(m, name))
+                setattr(self, name, bind(m, name, page_rows=page_rows))

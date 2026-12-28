@@ -1,5 +1,7 @@
 # 本地 RSI Agent 的候选实验
 
+本页记录原有实验和策略。新运行采用 [RFC 0014](binding-evidence.md) 的 `rsinfra.experiment.v2`。重放需保留完整实验目录，旧版记录缺少新验证字段。受控晋升测试与实际计时仍分开。
+
 [Qwen3.5 权重与输入](../examples/qwen35/README.md) · [融合契约](qwen35-fusion.md) · [Agent 入口](../examples/qwen35/rsi_agent.py) · [生成策略与门槛](../examples/qwen35/rsi_policy.py)
 
 当前实现针对 `Qwen/Qwen3.5-0.8B` 文本模型的单行 CPU Decode。Agent 读取观测，生成受限制的 MLIR 变体，在私有执行器完成构建、校验和配对测量，决定是否采用候选。它不访问外部生成服务、不下载权重、不写回默认绑定，也不负责发布。
