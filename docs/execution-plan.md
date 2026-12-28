@@ -1,6 +1,6 @@
 # RFC 0011 · Execution Plan IR 的绑定、寿命和重放条件
 
-**P1 规范、可执行守卫与轨迹参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [公共接口和页布局](storage.md) · [轮次表](scheduling.md) · [实现选择](mlir-model-compiler.md) · [原有单行 Graph](qwen35-decode.md)
+**P1 规范、可执行守卫与轨迹参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [公共接口和页布局](storage.md) · [轮次表](scheduling.md) · [实现选择](mlir-model-compiler.md) · [原有单行 Graph](qwen35-decode.md) · [缓存与推测验收](prefix-spec.md)
 
 ## 1. 哪些决定可以复用
 
@@ -54,6 +54,8 @@ Program 固定语义和权重角色，调度器每轮确定工作集合，Plan �
 `input` 占 `[0,8192)`，寿命 `[0,3)`。`hidden` 占 `[8192,16384)`，寿命 `[1,4)`。`staging` 在 `[3,5)` 复用 `input` 的字节。绑定检查设备空间、256 字节对齐、整数溢出、最小生存期和两个半开区间是否同时重叠。得到工作区上界 16384 字节。张量执行仍由 PyTorch 管理其实际临时分配，尚未把上述切片交给其分配器。
 
 事件以 SSA token 串行传递，必须恰好一次消费。它为依赖提供保守全序，避免在尚未证明无别名时重排。`@event` 是轨迹记录的外部签名。绑定器检查逐边的实际来源、事件效果和最终返回，不从字符串属性推断真实设备副作用。正式状态效果仍由 RFC 0007 的类型与 `MemoryEffectOpInterface` 表达。本版没有实现并行 DAG 复用。
+
+表中的事件描述强制依赖，不能当作 profiler 时间线。`Batch.__enter__` 会在分配私有页之前先固定并读取只读快照，`extend` 在取得全部写权后复核原 view 并打包模型输入。这些只读检查可能多次 gather。`Plan.traces` 记录验证后的事件模板，实际页写和发布另由 `PagedStore.events` 记录。临时区的字节布局仅做绑定检查，设备真实分配由 PyTorch 管理。
 
 ## 4. 捕获、失效与安全回退
 

@@ -4,6 +4,19 @@
 
 **当前设计入口**　[RFC 0006 · Model IR](docs/model-ir.md) 给出 Qwen3.5 打包入口的正式契约、HF 导入命令、状态槽和逐站点验证。[RFC 0007 · State IR](docs/state-ir.md) 规定 24 组状态的所有权、暂存、按序列发布与失败恢复。[RFC 0008 · Engine IR](docs/engine-ir.md) 从同一份模型执行整段 Prefill、逐步 Decode、Chunked Prefill 和 Mixed Batch。
 
+### 用一批请求读懂四层 IR
+
+从[共同接口图](docs/storage.md)和[逐轮状态表](docs/scheduling.md)开始。A 从 7 追加 3 行、B 从 32 追加 1 行。取消 B 后让 C 共享 A 的 10 行前缀，独立写尾页，再试算 4 行并重放接受的前 2 行。
+
+| 阅读顺序 | 可检查的 MLIR | 实际职责 |
+|---|---|---|
+| P0 [RFC 0009 · 存储与 Lowering](docs/storage.md) | [storage](examples/mlir/storage.mlir) | 物理页读写、所有权和回收 |
+| P0 [RFC 0010 · 连续调度](docs/scheduling.md) | [schedule](examples/mlir/schedule.mlir) | 准入、行和页额度、延期与下一轮 |
+| P1 [RFC 0011 · 执行计划](docs/execution-plan.md) | [plan](examples/mlir/plan.mlir) | 站点绑定、效果依赖、寿命与 Graph 轨迹守卫 |
+| P1 [RFC 0012 · 前缀缓存与推测执行](docs/prefix-spec.md) | [prefix-spec](examples/mlir/prefix-spec.mlir) | 最长完整前缀、分支、接受与恢复 |
+
+[跨层验收](examples/qwen35/verify_flow.py) 复用同一份 `@extend`。计算走 eager，Graph 仅验证轨迹。无权重可用 `uv run --no-project --python 3.12 examples/qwen35/test_schedule.py --trace` 重放缩小模型。
+
 [RFC 0005 · Model IR 与 State IR](docs/model-state-engine-ir.md) 从一次 `@extend` 推导状态的读写和提交规则，用混合批示例与真实权重反例说明未来 Engine IR 如何接入。[RFC 0003 · MLIR 模型编译器](docs/mlir-model-compiler.md) 说明 Model First 架构。[RFC 0004 · Qwen3.5 的多后端实现与回退](docs/qwen35-implementations.md) 对照 H20 的实测数据，说明哪些计算由 MLIR 描述、哪些操作由运行时负责，以及候选何时可以替换基线。
 
 从仓库根目录运行 `bash examples/check.sh cpu` 可在无需模型权重的情况下验证编译边界、绑定和回退。要复现 GPU 验收，先按[环境与快照说明](examples/qwen35/README.md#复现)设置 `MODEL`，在已分配的一张 GPU 上执行 `bash examples/check.sh gpu`。
@@ -35,12 +48,6 @@ uv run --no-project --python 3.12 examples/mlir/demo.py --dump-dir build/evidenc
 ```
 
 演示从 decoder 的 `mlp.gate_mul` 站点出发，在 IREE CPU 上比较整算子、递归分解和 MLIR Transform 分块。先对照 NumPy 参考，再以同条件实测中位数选型。带状态的 `rsi.attend_append` 由[独立构建的 rsi-opt](examples/mlir/README.md#构建独立的-rsi-opt) 做静态验证。
-
-[RFC 0009 · 存储与 Lowering](docs/storage.md) 将已提交快照映射到物理页，包含跨页验证与读写协议。
-
-[RFC 0010 · 连续调度](docs/scheduling.md) 用同一套输入重放等待、准入、延期和按序列提交。
-
-[RFC 0011 · Execution Plan](docs/execution-plan.md) 核对站点绑定、内存寿命、效果依赖与 Graph 轨迹守卫。
 
 ## 1. 总体架构
 

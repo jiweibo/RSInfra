@@ -1,6 +1,6 @@
 # RFC 0010 · Engine Scheduling IR 与连续组批
 
-**P0 规范与宿主执行**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [共用接口图和术语](storage.md) · [一步执行](engine-ir.md) · [执行计划](execution-plan.md) · [模型](model-ir.md)
+**P0 规范与宿主执行**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [共用接口图和术语](storage.md) · [一步执行](engine-ir.md) · [执行计划](execution-plan.md) · [模型](model-ir.md) · [缓存与推测验收](prefix-spec.md)
 
 ## 1. 从一次步骤到持续调度
 
