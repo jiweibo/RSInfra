@@ -2,6 +2,8 @@
 
 **架构提案 · Draft**　这里把 RSI（Recursive Self-Improvement）理解为：引擎在服务期间持续积累证据，Agent 据此改进推理实现和搜索策略。仓库包含最小 RSI Dialect、候选选型原型和已在单张 H20 上跑通的 [Qwen3.5-0.8B 文本执行器](examples/qwen35/README.md)。完整推理服务仍在设计中。
 
+[RFC 0003–0012 统一架构评审](docs/ir-architecture-review.md) 从同一批请求和一次候选替换出发，标出各层的决策权、实际执行路径和可复现的反例。
+
 **当前设计入口**　[RFC 0006 · Model IR](docs/model-ir.md) 给出 Qwen3.5 打包入口的正式契约、HF 导入命令、状态槽和逐站点验证。[RFC 0007 · State IR](docs/state-ir.md) 规定 24 组状态的所有权、暂存、按序列发布与失败恢复。[RFC 0008 · Engine IR](docs/engine-ir.md) 从同一份模型执行整段 Prefill、逐步 Decode、Chunked Prefill 和 Mixed Batch。
 
 ### 用一批请求读懂四层 IR
