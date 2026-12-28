@@ -78,13 +78,16 @@ class Store:
     def view(self, seq):
         return self._current[seq][0]
 
-    def _values(self, view):
+    def _check_view(self, view):
         self.model.check_identity()
         require(not self._poisoned, "device completion failed")
         require(
             isinstance(view, View) and view.seq in self._current and self.view(view.seq) is view,
             "stale or foreign snapshot",
         )
+
+    def _values(self, view):
+        self._check_view(view)
         return self._current[view.seq][1]
 
     def snapshot(self, view):
@@ -98,6 +101,7 @@ class Store:
         return new
 
     def synchronize(self):
+        require(not self._poisoned, "device completion failed")
         if self.model.device.type == "cuda":
             try:
                 torch.cuda.current_stream(self.model.device).synchronize()
@@ -121,6 +125,7 @@ class Batch:
         self._active = self._used = False
         self._pending = None
         self._deltas = {}
+        self._ready = False
 
     def __enter__(self):
         require(not self._active and not self._used, "consumed reservation")
@@ -142,17 +147,22 @@ class Batch:
     def __exit__(self, *exc):
         # A failed launch may still have enqueued work. Retain its references through the fence.
         try:
-            self.store.synchronize()
+            if not self.store._poisoned:
+                self.store.synchronize()
         finally:
-            self._deltas.clear()
-            self._pending = self._bases = self._inputs = self._parameters = None
-            self._active, self._used = False, True
-            self.store._busy.difference_update(self._names)
+            if self.store._poisoned:
+                self.store._retained = self
+        if self.store._poisoned:
+            return
+        self._deltas.clear()
+        self._pending = self._bases = self._inputs = self._parameters = None
+        self._active, self._used = False, True
+        self.store._busy.difference_update(self._names)
 
     def extend(self, *, trace=None, execute=None):
         require(self._active and not self._used, "missing or consumed lease")
         for view in self.views:
-            self.store._values(view)
+            self.store._check_view(view)
         self._used = True
         # cat always creates private input storage, including for a single sequence.
         self._inputs = tuple(torch.cat(values, 0) for values in zip(*self._bases, strict=True))
@@ -166,6 +176,13 @@ class Batch:
         return scores, self._pending
 
     def stage(self, pending):
+        handles = self._prepare(pending)
+        self.store.synchronize()
+        self._ready = True
+        return handles
+
+    def _prepare(self, pending):
+        # The streamed entry records its last device event after *all* private copies.
         require(
             self._active and pending is not None and pending is self._pending, "foreign or consumed result"
         )
@@ -188,18 +205,18 @@ class Batch:
             end = view.length + r - l
             check_slots(model.c, model.device, values, 1, end)
             deltas.append((object(), (view, end, tuple(values))))
-        self.store.synchronize()
         self._deltas = dict(deltas)
         return tuple(self._deltas)
 
     def finish(self, view, delta, keep_until):
         require(self._active and delta in self._deltas, "unknown or consumed delta")
+        require(self._ready, "unconfirmed device completion")
         owner, end, values = self._deltas[delta]
         require(owner is view, "cross-sequence delta")
         del self._deltas[delta]
         if keep_until is None:
             return None
-        self.store._values(view)
+        self.store._check_view(view)
         require(type(keep_until) is int and view.length < keep_until <= end, "outside lease")
         require(keep_until == end, "missing GDN checkpoint, discard and replay accepted inputs")
         updated = replace(view, version=view.version + 1, length=end)

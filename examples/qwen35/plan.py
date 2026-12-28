@@ -257,6 +257,7 @@ class Plan:
             trace["graph_trace"].append(f"segment.{len(self.bridges)}")
         # The trace describes the plan. Engine.step owns the actual effects and completion fence.
         before = self.model.calls
+        start = len(self.engine.history)
 
         def checked_decision(item, scores):
             result = item.view.length + len(item.tokens) if decide is None else decide(item, scores)
@@ -276,5 +277,10 @@ class Plan:
             raise
         finally:
             trace["calls"] = self.model.calls - before
+            if len(self.engine.history) > start:
+                actual = self.engine.history[start]
+                if "dependencies" in actual:
+                    trace["submission"] = actual["generation"]
+                    trace["dependencies"] = tuple(actual["dependencies"])
         trace["events"].extend(self.events)
         return output

@@ -1,5 +1,7 @@
 # RFC 0016 · Multi-LoRA 的动态参数与状态身份
 
+[RFC 0017](streams.md) 和 [RFC 0018](transfer.md) 复用本版本的有效权重与分段数值契约，分别验证设备完成以及独立 Prefill、Decode 进程的状态转移。
+
 **第一组 P0，可执行原型**　[总计划 #13](https://github.com/jiweibo/RSInfra/issues/13) · [核心契约](core-contracts.md) · [原始模型](model-ir.md) · [快照与前缀](prefix-spec.md) · [绑定和实调证据](binding-evidence.md)
 
 ## 1. 为什么模型之外的参数仍要进入契约
