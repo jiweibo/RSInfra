@@ -1,0 +1,7 @@
+{
+  "split_ms": 2.0216045,
+  "fused_ms": 2.3625420000000004,
+  "state_mismatches": 811775,
+  "timing_digest": "dc78c61985245cb35f153b5cbb1607c3e441ac2f01a1ac5f1460670cc55cb586",
+  "failure_digest": "90fd438962c7a417963584250b1a47ff2e00d812bcac0dfc963264d2eb28a1a6"
+}
