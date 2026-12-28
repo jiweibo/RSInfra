@@ -30,6 +30,11 @@ if __name__ == "__main__":
     run(decode)
     run(decode.replace("1 : i64", "2 : i64"), "one-row decode expansion")
     run(decode.replace("1 : i64", "1 : i32"), "one-row decode expansion")
+    plan = (FIXTURES / "plan.mlir").read_text()
+    run(run(plan))
+    run(plan.replace("@event(%e)", "@event(%d)"), "broken event dependency")
+    run(plan.replace("wait.stream", "read.view"), "broken event dependency at complete")
+    run(plan.replace("return %f", "return %start"), "broken event dependency")
     pair = (FIXTURES / "stage-pair.mlir").read_text()
     if "rsi.stage_pair" not in run(run(pair)):
         raise AssertionError("staged write was lost")

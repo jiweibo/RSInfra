@@ -79,6 +79,7 @@ class Store:
         return self._current[seq][0]
 
     def _values(self, view):
+        self.model.check_identity()
         require(not self._poisoned, "device completion failed")
         require(
             isinstance(view, View) and view.seq in self._current and self.view(view.seq) is view,

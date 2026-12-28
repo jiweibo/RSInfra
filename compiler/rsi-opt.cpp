@@ -191,10 +191,103 @@ static StringRef tag(Operation *op, StringRef name) {
   return attr ? attr.getValue() : StringRef();
 }
 
+// Check resource provenance independently from the family's Python importer.
+// This contract is for the unrolled, pre-bufferization form only.
+static LogicalResult verifyResources(func::FuncOp fn) {
+  if (!fn.getBody().hasOneBlock() || fn.getNumResults() < 2)
+    return fn.emitError("expected one packed resource boundary");
+  auto ret = dyn_cast<func::ReturnOp>(fn.front().getTerminator());
+  if (!ret)
+    return fn.emitError("expected packed return");
+  llvm::StringSet<> names;
+  unsigned state = 0;
+  Value embedding;
+  for (auto arg : fn.getArguments()) {
+    unsigned i = arg.getArgNumber();
+    auto get = [&](StringRef key) { return fn.getArgAttrOfType<StringAttr>(i, key); };
+    auto input = get("rsi.input"), weight = get("rsi.weight"), slot = get("rsi.state");
+    if (!!input + !!weight + !!slot != 1)
+      return fn.emitError("expected exactly one resource role for argument ") << i;
+    StringRef name = (input ? input : weight ? weight : slot).getValue();
+    if (name.empty() || !names.insert(name).second)
+      return fn.emitError("duplicate or empty resource identity ") << name;
+    if (weight && name == "model.language_model.embed_tokens.weight")
+      embedding = arg;
+    if (!slot)
+      continue;
+    if (++state >= fn.getNumResults() || !arg.hasOneUse())
+      return fn.emitError("missing or duplicated state use ") << name;
+    auto id = fn.getResultAttrOfType<StringAttr>(state, "rsi.state");
+    auto mode = fn.getResultAttrOfType<StringAttr>(state, "rsi.update");
+    auto &use = *arg.getUses().begin();
+    auto call = dyn_cast<func::CallOp>(use.getOwner());
+    auto result = dyn_cast<OpResult>(ret.getOperand(state));
+    unsigned lane = (state - 1) % 2;
+    if (!id || id != slot || !call || !result || result.getOwner() != call ||
+        use.getOperandNumber() != 3 + lane || result.getResultNumber() != 1 + lane ||
+        result.getType() != arg.getType())
+      return fn.emitError("state provenance mismatch for ") << name;
+    auto target = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+    StringRef kind = target ? tag(target, "rsi.contract") : StringRef();
+    bool append = kind == "qwen35.packed.full_attention@1";
+    std::string layer = std::to_string((state - 1) / 2);
+    StringRef role = append ? (lane ? ".v" : ".k") : (lane ? ".recurrent" : ".conv");
+    if (name != ("layer" + layer + role).str() ||
+        tag(call, "rsi.site") != "decoder.layers[" + layer + "]." +
+                                    (append ? "full_attention" : "linear_attention"))
+      return fn.emitError("wrong state owner for ") << name;
+    if (!mode || (!append && kind != "qwen35.packed.linear_attention@1") ||
+        mode.getValue() != (append ? "append" : "replace"))
+      return fn.emitError("wrong state transition for ") << name;
+  }
+  if (state + 1 != fn.getNumResults() || state % 2 || !embedding)
+    return fn.emitError("incomplete state or weight declaration");
+  llvm::StringSet<> users;
+  for (auto &use : embedding.getUses()) {
+    auto call = dyn_cast<func::CallOp>(use.getOwner());
+    if (!call || use.getOperandNumber() != 1 ||
+        !users.insert(tag(call, "rsi.site")).second)
+      return fn.emitError("unexpected tied weight use");
+  }
+  if (users.size() != 2 || !users.count("embedding") || !users.count("tied_head"))
+    return fn.emitError("embedding and head must share one weight");
+  return success();
+}
+
+// Index values are only scheduling tokens here. Require the complete effect chain.
+static LogicalResult verifyEvents(func::FuncOp fn) {
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 ||
+      fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex())
+    return fn.emitError("invalid plan entry");
+  const StringRef sites[] = {"reserve", "gather", "dispatch", "scatter", "complete", "resolve"};
+  const StringRef effects[] = {"acquire.lease", "read.view", "produce.updates",
+                               "write.private", "wait.stream", "consume.delta"};
+  Value token = fn.getArgument(0);
+  auto it = fn.front().begin();
+  for (unsigned i = 0; i < 6; ++i) {
+    auto call = dyn_cast<func::CallOp>(&*it);
+    if (!call || call.getCallee() != "event" || call.getNumOperands() != 1 ||
+        call.getNumResults() != 1 || call.getOperand(0) != token ||
+        !token.hasOneUse() || !call.getResult(0).getType().isIndex() ||
+        tag(call, "rsi.site") != sites[i] || tag(call, "rsi.effect") != effects[i])
+      return fn.emitError("broken event dependency at ") << sites[i];
+    token = call.getResult(0);
+    ++it;
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != token || !token.hasOneUse())
+    return fn.emitError("expected resolved completion");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
+  if (contract == "qwen35.packed_extend@1" && failed(verifyResources(fn)))
+    return failure();
+  if (contract == "plan.step@1" && failed(verifyEvents(fn)))
+    return failure();
   if (contract == "state.pair@1" || contract == "qwen35.stage@1")
     return verifyStage(fn, contract == "qwen35.stage@1");
   if (contract == "qwen35.linear_attention@1" && !fn.isExternal()) {

@@ -6,7 +6,7 @@ case ${1:-cpu} in
   cpu)
     for test in mlir/check mlir/test_framework mlir/test_packed_extend qwen35/test_import qwen35/test_packed_model \
                 qwen35/test_state_ir qwen35/test_storage qwen35/test_schedule qwen35/test_plan \
-                qwen35/test_prefix_spec qwen35/test_safety qwen35/test_binding qwen35/test_engine_ir \
+                qwen35/test_prefix_spec qwen35/test_safety qwen35/test_binding qwen35/test_core qwen35/test_engine_ir \
                 qwen35/test_timeline qwen35/test_decay qwen35/test_fusion qwen35/test_rsi; do
       uv run --no-project --python 3.12 "examples/$test.py"
     done

@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+[RFC 0015 · IR 核心契约与资源边界](docs/core-contracts.md) 从模型和真实步骤说明六个核心概念、状态来源及完成依赖。
+
 实现修订见 [RFC 0013 · 规则与发布](docs/rule-publication.md) 和 [RFC 0014 · 绑定与执行证据](docs/binding-evidence.md)。[可运行的版本回归](examples/qwen35/verify_revision.py) 同时覆盖负例、两种实际 packed MLP、独立重放和连续存储对照。
 
 当前规则与发布行为以 [RFC 0013](docs/rule-publication.md) 为准。试算与重放必须经 Session 准入，取消会同步更新等待队列和历史。
