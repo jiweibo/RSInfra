@@ -35,6 +35,26 @@ if __name__ == "__main__":
     run(plan.replace("@event(%e)", "@event(%d)"), "broken event dependency")
     run(plan.replace("wait.stream", "read.view"), "broken event dependency at complete")
     run(plan.replace("return %f", "return %start"), "broken event dependency")
+    dist = (FIXTURES / "distributed.mlir").read_text()
+    run(run(dist))
+    for before, after, why in [
+        ("plan.distributed@1", "plan.distributed@2", "expected distributed plan contract"),
+        ("0, 256, 512", "0, 256, 511", "invalid distributed binding or partition"),
+        ("@post(%sum)", "@post(%work)", "broken distributed dependency"),
+        ("@post(%bridge)", "@post(%work)", "broken distributed dependency"),
+        ("0, 3, 6", "0, 0, 6", "invalid distributed binding or partition"),
+        ("rsi.placement = array<i64: 1>", "rsi.placement = array<i64: 0>", "participant mismatch at last"),
+        ("0, 2, 3", "0, 3, 3", "invalid distributed binding or partition"),
+        ("all_to_allv.return", "all_to_allv.dispatch", "broken distributed dependency"),
+        ("rsi.order = 2", "rsi.order = 1", "distributed order mismatch"),
+        ("0, 2, 6", "0, 2, 7", "invalid distributed binding or partition"),
+        ("tensor<?x2x4xf32>", "tensor<?x4xf32>", "distributed packet mismatch"),
+        ("@wait(%q)", "@wait(%kv)", "broken distributed dependency"),
+        ("rsi.group = array<i64: 0, 1>", "rsi.group = array<i64: 0, 0>", "invalid distributed group"),
+        ("rsi.peers = array<i64: 0, 1>", "rsi.peers = array<i64: 1, 0>", "participant mismatch"),
+        ("host.wait", "host.post", "invalid distributed import"),
+    ]:
+        run(dist.replace(before, after, 1), why)
     graph = (FIXTURES / "cuda-plan.mlir").read_text()
     run(run(graph))
     run(graph.replace("@capture(%warm)", "@capture(%buffers)"), "broken graph dependency")

@@ -523,6 +523,84 @@ static LogicalResult verifyGraph(func::FuncOp fn, bool prepare) {
   return success();
 }
 
+// A single controller projects this checked order onto all participating ranks.
+// Check the entire schedule before constructing any transport or posting work.
+static LogicalResult verifyDistributed(func::FuncOp fn) {
+  auto group = fn->getAttrOfType<DenseI64ArrayAttr>("rsi.group");
+  auto cuts = fn->getAttrOfType<DenseI64ArrayAttr>("rsi.cuts");
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 ||
+      fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex() ||
+      !fn.getResultTypes()[0].isIndex() || tag(fn, "rsi.target") != "cpu" ||
+      !group || group.size() != 2 ||
+      !((group[0] == 0 && group[1] == 1) || (group[0] == 1 && group[1] == 0)))
+    return fn.emitError("invalid distributed group or entry");
+
+  struct Pattern {
+    StringRef name, axis, contract, impl;
+    int64_t extent, width;
+    SmallVector<StringRef> sites;
+  };
+  const Pattern patterns[] = {
+      {"tp", "intermediate", "neox.packed.mlp@1", "cpu.partial_mlp", 512, 128,
+       {"partial", "all_reduce.sum", "bias", "complete"}},
+      {"pp", "layer", "neox.packed_extend@1", "cpu.layer_range", 6, 128,
+       {"first", "send_recv", "last", "complete"}},
+      {"ep", "expert", "moe.forward@1", "cpu.routed_experts", 3, 4,
+       {"route", "all_to_allv.dispatch", "experts", "all_to_allv.return", "combine", "complete"}},
+      {"cp", "position", "nn.causal_context@1", "cpu.gather_kv", 6, 4,
+       {"local_kv", "all_gatherv", "causal", "complete"}},
+  };
+  auto p = llvm::find_if(patterns, [&](const Pattern &x) { return x.name == fn.getName(); });
+  if (p == std::end(patterns) || tag(fn, "rsi.axis") != p->axis ||
+      tag(fn, "rsi.operator") != p->contract || tag(fn, "rsi.impl") != p->impl ||
+      !cuts || cuts.size() != 3 || cuts[0] != 0 || cuts[2] != p->extent ||
+      cuts[1] <= 0 || cuts[1] >= cuts[2])
+    return fn.emitError("invalid distributed binding or partition");
+
+  Value token = fn.getArgument(0);
+  auto it = fn.front().begin();
+  for (auto [i, site] : llvm::enumerate(p->sites)) {
+    bool post = i % 2 == 0, last = site == "complete";
+    auto call = dyn_cast<func::CallOp>(&*it++);
+    if (!call || call.getCallee() != (post ? "post" : "wait") ||
+        call.getNumOperands() != 1 || call.getOperand(0) != token || !token.hasOneUse() ||
+        call.getNumResults() != 1 || !call.getResult(0).getType().isIndex() ||
+        tag(call, "rsi.site") != site ||
+        tag(call, "rsi.effect") != (post ? "submit.private" : last ? "wait.host" : "wait.exchange"))
+      return fn.emitError("broken distributed dependency at ") << site;
+    auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+    if (!callee || !callee.isExternal() || !callee->hasAttrOfType<UnitAttr>("rsi.native") ||
+        tag(callee, "rsi.contract") != (post ? "plan.post@1" : "plan.wait@1") ||
+        tag(callee, "rsi.impl") != (post ? "host.post" : "host.wait"))
+      return fn.emitError("invalid distributed import");
+    auto members = call->getAttrOfType<DenseI64ArrayAttr>(post ? "rsi.placement" : "rsi.peers");
+    auto expected = group.asArrayRef();
+    if (post && p->name == "pp")
+      expected = expected.slice(i / 2, 1);
+    if (!members || members.asArrayRef() != expected)
+      return fn.emitError("distributed participant mismatch at ") << site;
+    if (!post) {
+      auto order = call->getAttrOfType<IntegerAttr>("rsi.order");
+      if (!order || !order.getType().isInteger(64) || order.getInt() != int64_t(i / 2))
+        return fn.emitError("distributed order mismatch at ") << site;
+      auto packet = call->getAttrOfType<TypeAttr>("rsi.packet");
+      auto type = packet ? dyn_cast<RankedTensorType>(packet.getValue()) : RankedTensorType();
+      SmallVector<int64_t> shape = {ShapedType::kDynamic};
+      if (site == "all_gatherv")
+        shape.push_back(2);
+      shape.push_back(last && p->name == "pp" ? ShapedType::kDynamic : p->width);
+      if (!type || !type.getElementType().isF32() || type.getEncoding() ||
+          type.getShape() != ArrayRef<int64_t>(shape))
+        return fn.emitError("distributed packet mismatch at ") << site;
+    }
+    token = call.getResult(0);
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != token || !token.hasOneUse())
+    return fn.emitError("expected distributed completion");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
@@ -533,6 +611,10 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     return failure();
   if ((contract == "graph.prepare@1" || contract == "graph.submit@1") &&
       failed(verifyGraph(fn, contract == "graph.prepare@1")))
+    return failure();
+  if (fn->hasAttr("rsi.group") && fn->hasAttr("rsi.cuts") && contract != "plan.distributed@1")
+    return fn.emitError("expected distributed plan contract");
+  if (contract == "plan.distributed@1" && failed(verifyDistributed(fn)))
     return failure();
   if (contract == "spec.round@1" && failed(verifyRound(fn)))
     return failure();
