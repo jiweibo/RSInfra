@@ -17,11 +17,11 @@
 using namespace mlir;
 
 namespace rsi {
-struct CommittedKV : SideEffects::Resource::Base<CommittedKV> {
-  StringRef getName() final { return "rsi.committed_kv"; }
+struct CommittedState : SideEffects::Resource::Base<CommittedState> {
+  StringRef getName() final { return "rsi.committed_state"; }
 };
-struct TentativeKV : SideEffects::Resource::Base<TentativeKV> {
-  StringRef getName() final { return "rsi.tentative_kv"; }
+struct TentativeState : SideEffects::Resource::Base<TentativeState> {
+  StringRef getName() final { return "rsi.tentative_state"; }
 };
 } // namespace rsi
 
@@ -44,8 +44,8 @@ struct TentativeKV : SideEffects::Resource::Base<TentativeKV> {
 namespace rsi {
 void RSIDialect::initialize() {
   addTypes<ViewType, LeaseType, DeltaType>();
-  addAttributes<MaskAttr>();
-  addOperations<AttendAppend>();
+  addAttributes<MaskAttr, UpdateAttr>();
+  addOperations<AttendAppend, StagePair>();
 }
 
 LogicalResult MaskAttr::verify(function_ref<InFlightDiagnostic()> error,
@@ -79,6 +79,93 @@ LogicalResult AttendAppend::verify() {
   return success();
 }
 
+LogicalResult UpdateAttr::verify(function_ref<InFlightDiagnostic()> error,
+                                 StringRef kind) {
+  if (kind != "append" && kind != "replace")
+    return error() << "expected append or replace";
+  return success();
+}
+
+LogicalResult StagePair::verify() {
+  StringRef group = getView().getType().getGroup();
+  if (group.empty() || group != getLease().getType().getGroup() ||
+      group != getPending().getType().getGroup())
+    return emitOpError("mismatched state groups");
+  auto vector = getSegments().getType();
+  if (vector.getRank() != 1 || !vector.isDynamicDim(0))
+    return emitOpError("expected dynamic segment vector");
+  auto x = getFirst().getType(), y = getSecond().getType();
+  auto tail = [](RankedTensorType t, ArrayRef<int64_t> shape) {
+    return t.getRank() > 0 && t.isDynamicDim(0) &&
+           t.getShape().drop_front() == shape;
+  };
+  if (getUpdate().getKind() == "append") {
+    if (x != y || !tail(x, {2, 256}))
+      return emitOpError("expected a packed KV pair");
+  } else if (!tail(x, {6144, 4}) || !tail(y, {16, 128, 128}) ||
+             !y.getElementType().isF32()) {
+    return emitOpError("expected a GDN window and FP32 recurrence");
+  }
+  return success();
+}
+
+template <typename Op> static LogicalResult verifyEffects(Op op) {
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  cast<MemoryEffectOpInterface>(op.getOperation()).getEffects(effects);
+  auto has = [&](MemoryEffects::Effect *effect, SideEffects::Resource *resource,
+                 Value value) {
+    return llvm::any_of(effects, [&](const auto &entry) {
+      return entry.getEffect() == effect && entry.getResource() == resource &&
+             entry.getValue() == value;
+    });
+  };
+  if (effects.size() != 2 ||
+      !has(MemoryEffects::Read::get(), CommittedState::get(), op.getView()) ||
+      !has(MemoryEffects::Write::get(), TentativeState::get(), op.getLease()))
+    return op.emitOpError("incorrect committed read or tentative write");
+  return success();
+}
+
+// One ordered use of each pair. No casts, hidden consumers, or extra writes.
+static LogicalResult verifyStage(func::FuncOp fn, bool full) {
+  unsigned count = full ? 24 : 1;
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 + 4 * count ||
+      fn.getNumResults() != count)
+    return fn.emitError("incomplete state signature");
+  auto ret = dyn_cast<func::ReturnOp>(fn.front().getTerminator());
+  if (!ret)
+    return fn.emitError("expected direct state return");
+  auto it = fn.front().begin();
+  for (unsigned i = 0; i < count; ++i) {
+    auto op = dyn_cast<StagePair>(&*it);
+    if (!op)
+      return fn.emitError("expected one stage_pair per group");
+    ++it;
+    StringRef group = op.getView().getType().getGroup();
+    bool kv = op.getUpdate().getKind() == "append";
+    if (full && (group != "layer" + std::to_string(i) || kv != (i % 4 == 3)))
+      return op.emitOpError("unexpected Qwen state group or update");
+    unsigned base = 1 + 4 * i;
+    if (op.getSegments() != fn.getArgument(0) ||
+        !llvm::equal(op->getOperands().drop_front(), fn.getArguments().slice(base, 4)))
+      return op.emitOpError("wrong state argument order");
+    for (unsigned j = 0; j < 2; ++j) {
+      auto name = fn.getArgAttrOfType<StringAttr>(base + j, "rsi.state");
+      StringRef role = kv ? (j ? ".v" : ".k") : (j ? ".recurrent" : ".conv");
+      if (!name || name.getValue() != (group + role).str())
+        return op.emitOpError("state slot does not match the declared group");
+    }
+    if (!op.getLease().hasOneUse() || !op.getPending().hasOneUse() ||
+        ret.getOperand(i) != op.getPending())
+      return op.emitOpError("expected one write and one returned delta per group");
+    if (failed(verifyEffects(op)))
+      return failure();
+  }
+  if (&*it != ret.getOperation())
+    return fn.emitError("unexpected operation after stage_pair");
+  return success();
+}
+
 // This first state ABI is a single straight-line entry with one ownership
 // transfer. A generic SSA use-count alone would also allow a wrong consumer.
 static LogicalResult verifyAttention(func::FuncOp fn, AttendAppend op) {
@@ -95,20 +182,7 @@ static LogicalResult verifyAttention(func::FuncOp fn, AttendAppend op) {
   // No opaque calls, additional writes or unmodelled control flow.
   if (&fn.front().front() != op || op->getNextNode() != ret)
     return fn.emitError("unsupported operation in attention boundary");
-  SmallVector<MemoryEffects::EffectInstance> effects;
-  cast<MemoryEffectOpInterface>(op.getOperation()).getEffects(effects);
-  auto has = [&](MemoryEffects::Effect *effect, SideEffects::Resource *resource,
-                 Value value) {
-    return llvm::any_of(effects, [&](const auto &entry) {
-      return entry.getEffect() == effect && entry.getResource() == resource &&
-             entry.getValue() == value;
-    });
-  };
-  if (effects.size() != 2 ||
-      !has(MemoryEffects::Read::get(), CommittedKV::get(), op.getView()) ||
-      !has(MemoryEffects::Write::get(), TentativeKV::get(), op.getLease()))
-    return op.emitOpError("incorrect committed read or tentative write");
-  return success();
+  return verifyEffects(op);
 }
 
 static StringRef tag(Operation *op, StringRef name) {
@@ -120,6 +194,8 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
+  if (contract == "state.pair@1" || contract == "qwen35.stage@1")
+    return verifyStage(fn, contract == "qwen35.stage@1");
   if (contract == "nn.silu_mul@1") {
     auto isMatrix = [](Type t, int64_t width) {
       auto m = dyn_cast<RankedTensorType>(t);
@@ -135,6 +211,10 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
   llvm::StringSet<> sites;
   AttendAppend attention;
   auto result = fn.walk([&](Operation *op) -> WalkResult {
+    if (isa<StagePair>(op)) {
+      op->emitError("stage_pair outside a state contract");
+      return WalkResult::interrupt();
+    }
     if (auto append = dyn_cast<AttendAppend>(op)) {
       if (attention) {
         append.emitOpError("only one lease consumption supported");
@@ -180,7 +260,7 @@ struct VerifyProgram : PassWrapper<VerifyProgram, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VerifyProgram)
   StringRef getArgument() const final { return "rsi-verify-program"; }
   StringRef getDescription() const final {
-    return "Verify RSI sites and KV ownership";
+    return "Verify RSI sites and state ownership";
   }
   void runOnOperation() final {
     for (auto fn : getOperation().getOps<func::FuncOp>())

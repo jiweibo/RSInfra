@@ -34,7 +34,7 @@ uv run --no-project --python 3.12 examples/mlir/demo.py --dump-dir build/evidenc
 
 演示从 decoder 的 `mlp.gate_mul` 站点出发，在 IREE CPU 上比较整算子、递归分解和 MLIR Transform 分块。先对照 NumPy 参考，再以同条件实测中位数选型。带状态的 `rsi.attend_append` 由[独立构建的 rsi-opt](examples/mlir/README.md#构建独立的-rsi-opt) 做静态验证。
 
-[RFC 0006 · Model IR](docs/model-ir.md) 给出 Qwen3.5 打包入口的正式契约、HF 导入命令、状态槽和逐站点验证。
+[RFC 0006 · Model IR](docs/model-ir.md) 给出 Qwen3.5 打包入口的正式契约、HF 导入命令、状态槽和逐站点验证。[RFC 0007 · State IR](docs/state-ir.md) 规定 24 组状态的所有权、暂存、按序列发布与失败恢复。
 
 ## 1. 总体架构
 
