@@ -1,0 +1,294 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["torch==2.11.0", "safetensors==0.8.0", "iree-base-compiler==3.15.0", "iree-base-runtime==3.15.0", "ml-dtypes", "numpy"]
+# ///
+"""Import and bind the RFC 0006 packed Qwen3.5 text program once."""
+
+import argparse
+import hashlib
+import json
+from dataclasses import dataclass
+from functools import partial
+from itertools import accumulate, pairwise
+from pathlib import Path
+
+import model_ir
+import native
+import torch
+from executor import lower
+from hf_import import PREFIX, REVISION, load, specs
+from iree.compiler import ir
+from torch.nn import functional as F
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class Frame:
+    tokens: tuple[int, ...]
+    positions: tuple[int, ...]
+    segments: tuple[int, ...]
+    readouts: tuple[int, ...]
+    past_splits: tuple[int, ...]
+
+    def validate(self, c):
+        t = len(self.tokens)
+        for name in model_ir.FRAME:
+            values = getattr(self, name)
+            require(
+                type(values) is tuple and all(type(x) is int for x in values),
+                f"expected integers in {name}",
+            )
+        require(0 < t < 2**31 and all(0 <= x < c.vocab_size for x in self.tokens), "invalid tokens")
+        require(
+            self.segments
+            and self.segments[0] == 0
+            and self.segments[-1] == t
+            and all(a < b for a, b in pairwise(self.segments)),
+            "invalid segments",
+        )
+        require(
+            len(self.past_splits) == len(self.segments) and self.past_splits[0] == 0, "invalid past_splits"
+        )
+        require(not {248053, 248054, 248056, 248057}.intersection(self.tokens), "expected text tokens")
+        require(len(self.positions) == t, "positions length")
+        for (l, r), (a, b) in zip(pairwise(self.segments), pairwise(self.past_splits), strict=True):
+            past = b - a
+            require(0 <= past and past + r - l <= c.max_position_embeddings, "invalid context length")
+            require(self.positions[l:r] == tuple(range(past, past + r - l)), "invalid positions")
+        require(all(0 <= row < t for row in self.readouts), "invalid readout")
+
+    @classmethod
+    def pack(cls, chunks, lengths, readouts):
+        positions = tuple(p for ids, n in zip(chunks, lengths, strict=True) for p in range(n, n + len(ids)))
+        return cls(
+            tuple(x for ids in chunks for x in ids),
+            positions,
+            tuple(accumulate(map(len, chunks), initial=0)),
+            tuple(readouts),
+            tuple(accumulate(lengths, initial=0)),
+        )
+
+
+def verify_model(c, module):
+    """Check the unfused import form, including roles that MLIR types cannot distinguish."""
+    module.operation.verify()
+    table = ir.SymbolTable(module.operation)
+    fn = table["extend"]
+    require(
+        "rsi.contract" in fn.attributes and fn.attributes["rsi.contract"].value == model_ir.PACKED,
+        "unsupported model schema",
+    )
+    require(len(fn.body.blocks) == 1, "expected one entry block")
+    with ir.Location.unknown():
+        require(fn.attributes["rsi.config"] == model_ir.packed_config(c), "model config mismatch")
+    args = list(fn.arguments)
+    weights = specs(c)
+    start = len(model_ir.FRAME)
+    offset = start + len(weights)
+    require(
+        len(args) == offset + 2 * len(c.layer_types) and len(fn.type.results) == 1 + 2 * len(c.layer_types),
+        "model arity",
+    )
+    tensor = model_ir.tensor
+    hidden = tensor("?", c.hidden_size)
+    for i, (name, dtype) in enumerate(
+        zip(model_ir.FRAME, ("i64", "i64", "i32", "i32", "i64"), strict=True)
+    ):
+        require(
+            fn.arg_attrs[i]["rsi.input"].value == name and str(args[i].type) == tensor("?", dtype=dtype),
+            f"bad input {name}",
+        )
+    for i, (name, shape) in enumerate(weights.items(), start):
+        require(
+            fn.arg_attrs[i]["rsi.weight"].value == PREFIX + name and str(args[i].type) == tensor(*shape),
+            f"bad weight {name}",
+        )
+    w = dict(zip(weights, args[start:offset], strict=True))
+    ops = iter(fn.entry_block.operations)
+
+    def expect(opname, inputs, site):
+        op = next(ops, None)
+        require(
+            op is not None and op.operation.name == opname and list(op.operands) == inputs,
+            f"unexpected operation or SSA inputs at {site}",
+        )
+        return op
+
+    def call(name, site, inputs, types):
+        op = expect("func.call", inputs, site)
+        require(
+            op.attributes["rsi.site"].value == site and op.attributes["callee"].value == name,
+            f"bad site or callee at {site}",
+        )
+        decl = table[name]
+        require(
+            decl.is_external
+            and "rsi.native" in decl.attributes
+            and decl.attributes["rsi.contract"].value == f"qwen35.packed.{name}@1"
+            and decl.attributes["rsi.impl"].value == "torch." + name,
+            f"unsupported import {name}",
+        )
+        require([str(v.type) for v in op.results] == types, f"bad result at {site}")
+        return list(op.results)
+
+    embedding = w["embed_tokens.weight"]
+    (x,) = call("embed", "embedding", [args[0], embedding], [hidden])
+    trig = call("rope", "text_positions", [args[1]], [tensor("?", c.rotary_dim)] * 2)
+    outputs = []
+    for i, kind in enumerate(c.layer_types):
+        prefix, site = f"layers.{i}.", f"decoder.layers[{i}]."
+        (norm,) = call("rms", site + "input_norm", [x, w[prefix + "input_layernorm.weight"]], [hidden])
+        kv = kind == "full_attention"
+        group = prefix + ("self_attn." if kv else "linear_attn.")
+        state = args[offset + 2 * i : offset + 2 * i + 2]
+        types = model_ir.state_types(c, kind, packed=True)
+        for j, role in enumerate(model_ir.roles(kind)):
+            slot = i * 2 + j
+            tag = fn.res_attrs[1 + slot]
+            require(
+                fn.arg_attrs[offset + slot]["rsi.state"].value
+                == f"layer{i}.{role}"
+                == tag["rsi.state"].value
+                and tag["rsi.update"].value == ("append" if kv else "replace")
+                and str(state[j].type) == types[j],
+                f"invalid state declaration {i}/{role}",
+            )
+        inputs = [norm, args[2], args[4], *state, *(trig if kv else [])]
+        inputs.extend(v for key, v in w.items() if key.startswith(group))
+        out, first, second = call(kind, site + kind, inputs, [hidden, *types])
+        outputs.extend((first, second))
+        x = expect("arith.addf", [x, out], site + "residual").result
+        (norm,) = call(
+            "rms", site + "post_norm", [x, w[prefix + "post_attention_layernorm.weight"]], [hidden]
+        )
+        mlp = [w[prefix + f"mlp.{role}_proj.weight"] for role in ("gate", "up", "down")]
+        (change,) = call("mlp", site + "mlp", [norm, *mlp], [hidden])
+        x = expect("arith.addf", [x, change], site + "output").result
+    (norm,) = call("rms", "final_norm", [x, w["norm.weight"]], [hidden])
+    (chosen,) = call("select", "readout", [norm, args[3]], [hidden])
+    (logits,) = call("head", "tied_head", [chosen, embedding], [tensor("?", c.vocab_size)])
+    expect("func.return", [logits, *outputs], "return")
+
+
+def mix(c, full, x, segments, past_splits, first, second, *params):
+    """Only the stateful mixer sees segment boundaries. KV results contain new rows only."""
+    results = []
+    for i, ((l, r), (a, b)) in enumerate(
+        zip(pairwise(segments.tolist()), pairwise(past_splits.tolist()), strict=True)
+    ):
+        part = x[None, l:r]
+        if full:
+            k, v = (s[a:b].transpose(0, 1).unsqueeze(0).contiguous() for s in (first, second))
+            cos, sin, *weights = params
+            out, k, v = native.attention(c, part, k, v, cos[l:r], sin[l:r], *weights)
+            pair = [s[0, :, b - a :].transpose(0, 1) for s in (k, v)]
+        else:
+            out, conv, rec = native.delta(c, part, first[i : i + 1], second[i : i + 1], *params)
+            pair = [conv, rec]
+        results.append((out[0], *pair))
+    return tuple(torch.cat(values, dim=0) for values in zip(*results, strict=True))
+
+
+def slot_specs(c, batch, rows):
+    for kind in c.layer_types:
+        if kind == "full_attention":
+            for _ in range(2):
+                yield (rows, c.num_key_value_heads, c.head_dim), torch.bfloat16
+        else:
+            yield (batch, c.conv_width, c.linear_conv_kernel_dim), torch.bfloat16
+            yield (
+                (batch, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim),
+                torch.float32,
+            )
+
+
+def check_slots(c, device, values, batch, rows):
+    for i, (s, (shape, dtype)) in enumerate(zip(values, slot_specs(c, batch, rows), strict=True)):
+        require(s.shape == shape and s.dtype == dtype and s.device == device, f"invalid slot {i}")
+
+
+class PackedModel:
+    def __init__(self, c, weights):
+        self.c = c
+        self.device = weights["embed_tokens.weight"].device
+        expected = specs(c)
+        require(weights.keys() == expected.keys(), "weight set mismatch")
+        for key, shape in expected.items():
+            t = weights[key]
+            require(
+                t.shape == shape
+                and t.dtype == torch.bfloat16
+                and t.device == self.device
+                and t.is_contiguous(),
+                f"invalid weight layout {key}",
+            )
+        self.weights = tuple(weights[k] for k in expected)
+        self.text = model_ir.program(c, packed=True)
+        self.digest = hashlib.sha256(self.text.encode()).hexdigest()
+        adapters = {
+            "torch.embed": F.embedding,
+            "torch.rope": partial(native.positions, c),
+            "torch.rms": partial(native.rms, eps=c.rms_norm_eps),
+            "torch.linear_attention": partial(mix, c, False),
+            "torch.full_attention": partial(mix, c, True),
+            "torch.mlp": native.mlp,
+            "torch.select": lambda x, idx: x.index_select(0, idx),
+            "torch.head": F.linear,
+        }
+        with ir.Context():
+            module = ir.Module.parse(self.text)
+            verify_model(c, module)
+            self._execute = lower(module, "extend", adapters)
+        self.calls = 0
+
+    @torch.inference_mode()
+    def extend(self, frame, states, *, trace=None):
+        frame.validate(self.c)
+        batch = len(frame.segments) - 1
+        check_slots(self.c, self.device, states, batch, frame.past_splits[-1])
+        # Segment metadata remains on the host. No device-to-host index readback.
+        self.calls += 1
+        scores, *pending = self._execute(
+            torch.tensor(frame.tokens, dtype=torch.int64, device=self.device),
+            torch.tensor(frame.positions, dtype=torch.int64, device=self.device),
+            torch.tensor(frame.segments, dtype=torch.int32, device="cpu"),
+            torch.tensor(frame.readouts, dtype=torch.int32, device=self.device),
+            torch.tensor(frame.past_splits, dtype=torch.int64, device="cpu"),
+            *self.weights,
+            *states,
+            trace=trace,
+        )
+        require(
+            scores.shape == (len(frame.readouts), self.c.vocab_size)
+            and scores.dtype == torch.bfloat16
+            and scores.device == self.device,
+            "bad scores",
+        )
+        check_slots(self.c, self.device, pending, batch, len(frame.tokens))
+        return scores, tuple(pending)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    torch.set_num_threads(4)
+    model = PackedModel(*load(args.model, "cpu"))
+    args.output.parent.mkdir(exist_ok=True, parents=True)
+    args.output.write_text(model.text)
+    print(
+        json.dumps(
+            {
+                "schema": model_ir.PACKED,
+                "revision": REVISION,
+                "weights": len(model.weights),
+                "slots": 2 * len(model.c.layer_types),
+                "sha256": model.digest,
+            }
+        )
+    )

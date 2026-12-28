@@ -4,13 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 case ${1:-cpu} in
   cpu)
-    for test in mlir/check mlir/test_framework mlir/test_packed_extend qwen35/test_import qwen35/test_timeline \
-                qwen35/test_decay qwen35/test_fusion qwen35/test_rsi; do
+    for test in mlir/check mlir/test_framework mlir/test_packed_extend qwen35/test_import qwen35/test_packed_model \
+                qwen35/test_state_ir qwen35/test_engine_ir qwen35/test_timeline qwen35/test_decay \
+                qwen35/test_fusion qwen35/test_rsi; do
       uv run --no-project --python 3.12 "examples/$test.py"
     done
     if [[ -n ${RSI_OPT:-} ]]; then
       uv run --no-project --python 3.12 examples/mlir/demo.py --rsi-opt "$RSI_OPT"
-      for fixture in attend-append packed-extend; do
+      for fixture in attend-append packed-extend stage-pair engine-step; do
         "$RSI_OPT" "examples/mlir/$fixture.mlir" \
           '--pass-pipeline=builtin.module(rsi-verify-program,canonicalize,cse,rsi-verify-program)' -o /dev/null
       done

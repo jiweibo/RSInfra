@@ -25,6 +25,19 @@ def run(module, diagnostic=None):
 
 
 if __name__ == "__main__":
+    pair = (FIXTURES / "stage-pair.mlir").read_text()
+    if "rsi.stage_pair" not in run(run(pair)):
+        raise AssertionError("staged write was lost")
+    run(pair.replace('"append"', '"commit"'), "expected append or replace")
+    run(pair.replace('"append"', '"replace"'), "expected a GDN window")
+    run(pair.replace('lease<"layer3">', 'lease<"layer4">'), "mismatched state groups")
+    run(pair.replace('"layer3.k"', '"layer3.v"'), "state slot does not match")
+    run(pair.replace("%k, %v,", "%v, %k,"), "wrong state argument order")
+    run(pair.replace("%view, %lease)", "%view, %view)"), "expects different type")
+    run(pair.replace("state.pair@1", "qwen35.stage@1"), "incomplete state signature")
+    run(pair.replace("state.pair@1", "state.pair@2"), "outside a state contract")
+    extra = '%extra = builtin.unrealized_conversion_cast %d : !rsi.delta<"layer3"> to i64'
+    run(pair.replace("    return", f"    {extra}\n    return"), "one returned delta per group")
     valid = (FIXTURES / "attend-append.mlir").read_text()
     if "rsi.attend_append" not in run(run(valid)):
         raise AssertionError("expected the effectful op to survive round-trip and CSE")

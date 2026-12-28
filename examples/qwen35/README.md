@@ -12,6 +12,19 @@
 
 [RFC 0005](../../docs/model-state-engine-ir.md) 用 [check_prefix.py](check_prefix.py) 验证单序列试算 4 行后只接受前 2 行的状态恢复。它对比从原快照重放和仅裁剪 KV 两种结果，分别检查 48 个状态及下一步 logits。该实验独立于 GPU 性能验收。
 
+## 使用 Engine IR
+
+[Model IR](../../docs/model-ir.md)、[State IR](../../docs/state-ir.md) 和 [Engine IR](../../docs/engine-ir.md) 共用同一个 24 层 `@extend`。完成下方的环境与固定快照准备后，可在仓库根目录执行以下命令。第一条以 16 行为上限分块，在第一个请求开始 Decode 时加入第二个请求。`--limit` 限制每条请求生成的 token 数。
+
+```bash
+uv run --no-project --python 3.12 examples/qwen35/run_engine.py "$MODEL" \
+  --prompt '请只用一句话回答：中国的首都是哪里？' --prompt '1+1 等于几？' --chunk 16 --limit 3
+uv run --no-project --python 3.12 examples/qwen35/verify_engine.py "$MODEL" --device cpu --output build/engine-cpu
+python examples/qwen35/check_engine.py build/engine-cpu
+```
+
+在准备好的单卡环境中，用 `python examples/qwen35/verify_engine.py "$MODEL" --device cuda --output build/engine-gpu` 单独核对混合批，不需要编译新 kernel。验证命令要求新的输出目录。原有 `generate.py`、`check.sh gpu` 和下文 Graph 实验继续使用单请求路径。
+
 ## 复现
 
 在仓库根目录执行。使用已分配的一张 GPU。脚本要求只暴露这一张卡，至少剩余 10 GiB，PyTorch allocator 上限设为该卡容量的 8%。该限制按 H20 设置。小显存设备需另行评估。

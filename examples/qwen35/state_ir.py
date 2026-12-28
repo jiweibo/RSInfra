@@ -1,0 +1,208 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["torch==2.11.0", "iree-base-compiler==3.15.0", "iree-base-runtime==3.15.0", "ml-dtypes", "numpy"]
+# ///
+"""RFC 0007. Typed staging projection and a synchronous, single-owner state store."""
+
+import argparse
+from dataclasses import dataclass, replace
+from itertools import accumulate, pairwise
+from pathlib import Path
+
+import model_ir
+import torch
+from packed_model import check_slots, require, slot_specs
+
+
+def stage_module(c):
+    """Emit the storage boundary for rsi-opt. The IREE wheel has no RSI dialect."""
+    args, body, results, types = ["%segments: tensor<?xi32>"], [], [], []
+    for i, kind in enumerate(c.layer_types):
+        group = f"layer{i}"
+        names = [f"%x{i}", f"%y{i}", f"%v{i}", f"%w{i}"]
+        pair = model_ir.state_types(c, kind, packed=True)
+        roles = model_ir.roles(kind)
+        for name, ty, role in zip(names[:2], pair, roles, strict=True):
+            args.append(f'{name}: {ty} {{rsi.state = "{group}.{role}"}}')
+        view, lease, delta = [f'!rsi.{t}<"{group}">' for t in ("view", "lease", "delta")]
+        args.extend([f"{names[2]}: {view}", f"{names[3]}: {lease}"])
+        mode = "append" if kind == "full_attention" else "replace"
+        operands = ", ".join(["%segments", *names])
+        signature = ", ".join(["tensor<?xi32>", *pair, view, lease])
+        body.append(
+            f'    %d{i} = rsi.stage_pair({operands}) #rsi.update<"{mode}"> as ({signature}) -> {delta}'
+        )
+        results.append(f"%d{i}")
+        types.append(delta)
+    result_types = ", ".join(types)
+    return (
+        "module {\n  func.func @stage(\n      "
+        + ",\n      ".join(args)
+        + f') -> ({result_types}) attributes {{rsi.contract = "qwen35.stage@1"}} {{\n'
+        + "\n".join(body)
+        + f"\n    return {', '.join(results)} : {result_types}\n  }}\n}}\n"
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class View:
+    seq: str
+    epoch: int = 1
+    version: int = 0
+    length: int = 0
+
+
+class Store:
+    """One host owner and one stream. Committed tensors never escape through the public API."""
+
+    def __init__(self, model):
+        self.model = model
+        self._current = {}
+        self._busy = set()
+        self._poisoned = False
+        self._empty = tuple(
+            torch.zeros(shape, dtype=dtype, device=model.device)
+            for shape, dtype in slot_specs(model.c, 1, 0)
+        )
+
+    def open(self, seq, *, branch=None):
+        require(type(seq) is str and seq and seq not in self._current, "duplicate or empty sequence")
+        values = self._values(branch) if branch is not None else self._empty
+        view = View(seq, length=branch.length if branch is not None else 0)
+        self._current[seq] = (view, values)
+        return view
+
+    def view(self, seq):
+        return self._current[seq][0]
+
+    def _values(self, view):
+        require(not self._poisoned, "device completion failed")
+        require(
+            isinstance(view, View) and view.seq in self._current and self.view(view.seq) is view,
+            "stale or foreign snapshot",
+        )
+        return self._current[view.seq][1]
+
+    def snapshot(self, view):
+        return tuple(v.clone() for v in self._values(view))
+
+    def cancel(self, view):
+        # Invalidate the attempt. The owner may explicitly resume the old prefix under a new epoch.
+        contents = self._values(view)
+        new = replace(view, epoch=view.epoch + 1)
+        self._current[view.seq] = (new, contents)
+        return new
+
+    def synchronize(self):
+        if self.model.device.type == "cuda":
+            try:
+                torch.cuda.current_stream(self.model.device).synchronize()
+            except RuntimeError:
+                self._poisoned = True
+                raise
+
+    def acquire(self, views, frame):
+        return Batch(self, tuple(views), frame)
+
+
+def storage_ids(tensors):
+    return [t.untyped_storage().data_ptr() for t in tensors if t.numel()]
+
+
+class Batch:
+    """Owns a single invocation from reservation through per-sequence resolution."""
+
+    def __init__(self, store, views, frame):
+        self.store, self.views, self.frame = store, views, frame
+        self._active = self._used = False
+        self._pending = None
+        self._deltas = {}
+
+    def __enter__(self):
+        require(not self._active and not self._used, "consumed reservation")
+        self.frame.validate(self.store.model.c)
+        self._names = {v.seq for v in self.views}
+        require(
+            len(self._names) == len(self.views) and self._names.isdisjoint(self.store._busy),
+            "duplicate or overlapping writer",
+        )
+        self._bases = tuple(self.store._values(v) for v in self.views)
+        require(
+            tuple(accumulate((v.length for v in self.views), initial=0)) == self.frame.past_splits,
+            "frame does not match committed lengths",
+        )
+        self.store._busy.update(self._names)
+        self._active = True
+        return self
+
+    def __exit__(self, *exc):
+        # A failed launch may still have enqueued work. Retain its references through the fence.
+        try:
+            self.store.synchronize()
+        finally:
+            self._deltas.clear()
+            self._pending = self._bases = self._inputs = None
+            self._active, self._used = False, True
+            self.store._busy.difference_update(self._names)
+
+    def extend(self, *, trace=None):
+        require(self._active and not self._used, "missing or consumed lease")
+        for view in self.views:
+            self.store._values(view)
+        self._used = True
+        # cat always creates private input storage, including for a single sequence.
+        self._inputs = tuple(torch.cat(values, 0) for values in zip(*self._bases, strict=True))
+        scores, self._pending = self.store.model.extend(self.frame, self._inputs, trace=trace)
+        return scores, self._pending
+
+    def stage(self, pending):
+        require(
+            self._active and pending is not None and pending is self._pending, "foreign or consumed result"
+        )
+        self._pending = None
+        model = self.store.model
+        check_slots(model.c, model.device, pending, len(self.views), len(self.frame.tokens))
+        writes = storage_ids(pending)
+        reads = set(storage_ids(self._inputs + model.weights))
+        for base in self._bases:
+            reads.update(storage_ids(base))
+        require(len(set(writes)) == len(writes) and reads.isdisjoint(writes), "illegal state alias")
+        deltas = []
+        for i, (view, (l, r)) in enumerate(zip(self.views, pairwise(self.frame.segments), strict=True)):
+            values = []
+            for j, (old, new) in enumerate(zip(self._bases[i], pending, strict=True)):
+                if model.c.layer_types[j // 2] == "full_attention":
+                    values.append(torch.cat((old, new[l:r]), dim=0))
+                else:
+                    values.append(new[i : i + 1].clone())
+            end = view.length + r - l
+            check_slots(model.c, model.device, values, 1, end)
+            deltas.append((object(), (view, end, tuple(values))))
+        self.store.synchronize()
+        self._deltas = dict(deltas)
+        return tuple(self._deltas)
+
+    def finish(self, view, delta, keep_until):
+        require(self._active and delta in self._deltas, "unknown or consumed delta")
+        owner, end, values = self._deltas[delta]
+        require(owner is view, "cross-sequence delta")
+        del self._deltas[delta]
+        if keep_until is None:
+            return None
+        self.store._values(view)
+        require(type(keep_until) is int and view.length < keep_until <= end, "outside lease")
+        require(keep_until == end, "missing GDN checkpoint, discard and replay accepted inputs")
+        updated = replace(view, version=view.version + 1, length=end)
+        self.store._current[view.seq] = (updated, values)
+        return updated
+
+
+if __name__ == "__main__":
+    from hf_import import config
+    from test_import import fixture
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(stage_module(config(fixture())))
