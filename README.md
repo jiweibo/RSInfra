@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+[RFC 0016 · Multi-LoRA 资源与动态参数](docs/multi-lora.md) 将两种非训练测试适配器和基础请求放进同一次 `@extend`。可从[权重合并 MLIR](examples/mlir/lora-merge.mlir)、[真实权重验收](examples/qwen35/verify_lora.py)和[复现入口](examples/qwen35/README.md#多适配器验证)检查有效参数、状态差异和回收。
+
 [RFC 0015 · IR 核心契约与资源边界](docs/core-contracts.md) 从模型和真实步骤说明六个核心概念、状态来源及完成依赖。
 
 实现修订见 [RFC 0013 · 规则与发布](docs/rule-publication.md) 和 [RFC 0014 · 绑定与执行证据](docs/binding-evidence.md)。[可运行的版本回归](examples/qwen35/verify_revision.py) 同时覆盖负例、两种实际 packed MLP、独立重放和连续存储对照。

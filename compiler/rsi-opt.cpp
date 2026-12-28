@@ -201,18 +201,34 @@ static LogicalResult verifyResources(func::FuncOp fn) {
     return fn.emitError("expected packed return");
   llvm::StringSet<> names;
   unsigned state = 0;
-  Value embedding;
+  bool routed = tag(fn, "rsi.contract") == "qwen35.packed_extend@2";
+  Value embedding, segments, selector, table, up;
+  StringRef targetWeight = "model.language_model.layers.0.mlp.up_proj.weight";
   for (auto arg : fn.getArguments()) {
     unsigned i = arg.getArgNumber();
     auto get = [&](StringRef key) { return fn.getArgAttrOfType<StringAttr>(i, key); };
     auto input = get("rsi.input"), weight = get("rsi.weight"), slot = get("rsi.state");
-    if (!!input + !!weight + !!slot != 1)
+    auto parameter = get("rsi.parameter");
+    if (!!input + !!weight + !!slot + !!parameter != 1)
       return fn.emitError("expected exactly one resource role for argument ") << i;
+    if (parameter) {
+      if (!routed || table || parameter.getValue() != targetWeight ||
+          i + 1 != fn.getNumArguments())
+        return fn.emitError("wrong effective weight target");
+      table = arg;
+      continue;
+    }
     StringRef name = (input ? input : weight ? weight : slot).getValue();
     if (name.empty() || !names.insert(name).second)
       return fn.emitError("duplicate or empty resource identity ") << name;
     if (weight && name == "model.language_model.embed_tokens.weight")
       embedding = arg;
+    if (input && name == "segments")
+      segments = arg;
+    if (input && name == "adapter_ids")
+      selector = arg;
+    if (weight && name == targetWeight)
+      up = arg;
     if (!slot)
       continue;
     if (++state >= fn.getNumResults() || !arg.hasOneUse())
@@ -242,6 +258,41 @@ static LogicalResult verifyResources(func::FuncOp fn) {
   }
   if (state + 1 != fn.getNumResults() || state % 2 || !embedding)
     return fn.emitError("incomplete state or weight declaration");
+  if (!routed && selector)
+    return fn.emitError("dynamic selectors require packed_extend@2");
+  if (routed) {
+    if (!segments || !up || !selector || !table || !selector.hasOneUse() ||
+        !table.hasOneUse() || fn.getArgument(fn.getNumArguments()-2) != selector)
+      return fn.emitError("missing or duplicated adapter operands");
+    unsigned norms = 0;
+    for (auto op : fn.front().getOps<func::CallOp>()) {
+      StringRef site = tag(op, "rsi.site");
+      if (!site.ends_with("_norm"))
+        continue;
+      if (op.getCallee() != "segment_rms" || op.getNumOperands() != 3 ||
+          op.getOperand(2) != segments)
+        return op.emitOpError("expected original segments for normalization");
+      ++norms;
+    }
+    if (norms != state + 1)
+      return fn.emitError("incomplete segmented normalization");
+    auto route = dyn_cast<func::CallOp>(*selector.getUsers().begin());
+    if (!route || route.getNumOperands() != 7 || route.getOperand(2) != up ||
+        route.getOperand(4) != segments || route.getOperand(5) != selector ||
+        route.getOperand(6) != table || tag(route, "rsi.site") != "decoder.layers[0].mlp")
+      return fn.emitError("invalid segment or adapter routing");
+    auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(route, route.getCalleeAttr());
+    auto w = dyn_cast<RankedTensorType>(up.getType());
+    auto t = dyn_cast<RankedTensorType>(table.getType());
+    auto ids = dyn_cast<RankedTensorType>(selector.getType());
+    if (!callee || tag(callee, "rsi.contract") != "qwen35.packed.lora_mlp@1" ||
+        tag(callee, "rsi.impl") != "torch.lora_mlp" || !w || !t || !ids ||
+        ids.getRank() != 1 || !ids.isDynamicDim(0) || !ids.getElementType().isInteger(32) ||
+        w.getRank() != 2 || !w.getElementType().isBF16() || t.getRank() != 3 ||
+        !t.isDynamicDim(0) || !t.getElementType().isBF16() ||
+        t.getShape().drop_front() != w.getShape())
+      return fn.emitError("incompatible adapter signature or implementation");
+  }
   llvm::StringSet<> users;
   for (auto &use : embedding.getUses()) {
     auto call = dyn_cast<func::CallOp>(use.getOwner());
@@ -284,7 +335,8 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
-  if (contract == "qwen35.packed_extend@1" && failed(verifyResources(fn)))
+  if ((contract == "qwen35.packed_extend@1" || contract == "qwen35.packed_extend@2") &&
+      failed(verifyResources(fn)))
     return failure();
   if (contract == "plan.step@1" && failed(verifyEvents(fn)))
     return failure();
@@ -302,7 +354,7 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     if (!fn.isExternal() || !fn->hasAttr("rsi.native") || !rows ||
         tag(fn, "rsi.selected_site").empty() || tag(fn, "rsi.impl").empty() ||
         tag(fn, "rsi.target").empty() || tag(fn, "rsi.artifact").size() != 64 ||
-        contract != "qwen35.packed.mlp@1")
+        (contract != "qwen35.packed.mlp@1" && contract != "qwen35.packed.lora_mlp@1"))
       return fn.emitError("incomplete packed binding");
     int64_t last = 0;
     for (int64_t row : rows.asArrayRef()) {

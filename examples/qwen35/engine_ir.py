@@ -27,7 +27,7 @@ class Work:
     ticket: acceptance.Ticket | None = None
 
 
-def verify_step(module):
+def verify_step(module, contract=model_ir.PACKED):
     """Restrict tickets to their intended consumers before resolving any host imports."""
     module.operation.verify()
     table = ir.SymbolTable(module.operation)
@@ -70,7 +70,7 @@ def verify_step(module):
     scores, writes = check("invoke", [frame, lease], [SCORES, "index"])
     invoke = table["invoke"].attributes
     require(
-        invoke["rsi.entry"].value == "extend" and invoke["rsi.model"].value == model_ir.PACKED,
+        invoke["rsi.entry"].value == "extend" and invoke["rsi.model"].value == contract,
         "incompatible model entry",
     )
     (ready,) = check("stage", [writes], ["index"])
@@ -92,7 +92,9 @@ class Engine:
         self.history = []
         self._scope = None
         self._authorized = None
-        self.text = PROGRAM.read_text() if program is None else program
+        self.text = (
+            PROGRAM.read_text().replace(model_ir.PACKED, model.contract) if program is None else program
+        )
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {
             "host.pack": self._pack,
@@ -104,7 +106,7 @@ class Engine:
         }
         with ir.Context():
             module = ir.Module.parse(self.text)
-            verify_step(module)
+            verify_step(module, model.contract)
             self._run = lower(module, "step", adapters)
 
     def _put(self, value):

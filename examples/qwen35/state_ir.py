@@ -145,7 +145,7 @@ class Batch:
             self.store.synchronize()
         finally:
             self._deltas.clear()
-            self._pending = self._bases = self._inputs = None
+            self._pending = self._bases = self._inputs = self._parameters = None
             self._active, self._used = False, True
             self.store._busy.difference_update(self._names)
 
@@ -156,9 +156,13 @@ class Batch:
         self._used = True
         # cat always creates private input storage, including for a single sequence.
         self._inputs = tuple(torch.cat(values, 0) for values in zip(*self._bases, strict=True))
-        scores, self._pending = self.store.model.extend(
-            self.frame, self._inputs, trace=trace, **({} if execute is None else {"execute": execute})
-        )
+        self._parameters = ()
+        options = {} if execute is None else {"execute": execute}
+        if self.store.model.lora:
+            require(hasattr(self.store, "parameters"), "missing adapter store")
+            self._parameters = options["parameters"] = self.store.parameters(self.views)
+            self.store.check_parameters(self.views, *options["parameters"])
+        scores, self._pending = self.store.model.extend(self.frame, self._inputs, trace=trace, **options)
         return scores, self._pending
 
     def stage(self, pending):
@@ -169,7 +173,7 @@ class Batch:
         model = self.store.model
         check_slots(model.c, model.device, pending, len(self.views), len(self.frame.tokens))
         writes = storage_ids(pending)
-        reads = set(storage_ids(self._inputs + model.weights))
+        reads = set(storage_ids(self._inputs + model.weights + self._parameters))
         for base in self._bases:
             reads.update(storage_ids(base))
         require(len(set(writes)) == len(writes) and reads.isdisjoint(writes), "illegal state alias")

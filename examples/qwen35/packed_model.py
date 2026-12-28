@@ -74,13 +74,14 @@ class Frame:
         )
 
 
-def verify_model(c, module):
+def verify_model(c, module, *, lora=False):
     """Check the unfused import form, including roles that MLIR types cannot distinguish."""
     module.operation.verify()
     table = ir.SymbolTable(module.operation)
     fn = table["extend"]
     require(
-        "rsi.contract" in fn.attributes and fn.attributes["rsi.contract"].value == model_ir.PACKED,
+        "rsi.contract" in fn.attributes
+        and fn.attributes["rsi.contract"].value == (model_ir.LORA if lora else model_ir.PACKED),
         "unsupported model schema",
     )
     require(len(fn.body.blocks) == 1, "expected one entry block")
@@ -91,7 +92,8 @@ def verify_model(c, module):
     start = len(model_ir.FRAME)
     offset = start + len(weights)
     require(
-        len(args) == offset + 2 * len(c.layer_types) and len(fn.type.results) == 1 + 2 * len(c.layer_types),
+        len(args) == offset + 2 * len(c.layer_types) + (2 if lora else 0)
+        and len(fn.type.results) == 1 + 2 * len(c.layer_types),
         "model arity",
     )
     tensor = model_ir.tensor
@@ -107,6 +109,14 @@ def verify_model(c, module):
         require(
             fn.arg_attrs[i]["rsi.weight"].value == PREFIX + name and str(args[i].type) == tensor(*shape),
             f"bad weight {name}",
+        )
+    if lora:
+        require(
+            fn.arg_attrs[len(args) - 2]["rsi.input"].value == "adapter_ids"
+            and fn.arg_attrs[len(args) - 1]["rsi.parameter"].value == PREFIX + model_ir.UP_WEIGHT
+            and str(args[-2].type) == "tensor<?xi32>"
+            and str(args[-1].type) == tensor("?", c.intermediate_size, c.hidden_size),
+            "wrong dynamic parameter ABI",
         )
     w = dict(zip(weights, args[start:offset], strict=True))
     ops = iter(fn.entry_block.operations)
@@ -136,6 +146,11 @@ def verify_model(c, module):
         require([str(v.type) for v in op.results] == types, f"bad result at {site}")
         return list(op.results)
 
+    def rms(site, value, scale):
+        if lora:
+            return call("segment_rms", site, [value, scale, args[2]], [hidden])[0]
+        return call("rms", site, [value, scale], [hidden])[0]
+
     embedding = w["embed_tokens.weight"]
     (x,) = call("embed", "embedding", [args[0], embedding], [hidden])
     trig = call("rope", "text_positions", [args[1]], [tensor("?", c.rotary_dim)] * 2)
@@ -143,7 +158,7 @@ def verify_model(c, module):
     schema = model_ir.schema(c)
     for i, kind in enumerate(c.layer_types):
         prefix, site = f"layers.{i}.", f"decoder.layers[{i}]."
-        (norm,) = call("rms", site + "input_norm", [x, w[prefix + "input_layernorm.weight"]], [hidden])
+        norm = rms(site + "input_norm", x, w[prefix + "input_layernorm.weight"])
         kv = kind == "full_attention"
         group = prefix + ("self_attn." if kv else "linear_attn.")
         state = args[offset + 2 * i : offset + 2 * i + 2]
@@ -180,16 +195,22 @@ def verify_model(c, module):
         out, first, second = call(kind, site + kind, inputs, [hidden, *types])
         outputs.extend((first, second))
         x = expect("arith.addf", [x, out], site + "residual").result
-        (norm,) = call(
-            "rms", site + "post_norm", [x, w[prefix + "post_attention_layernorm.weight"]], [hidden]
-        )
+        norm = rms(site + "post_norm", x, w[prefix + "post_attention_layernorm.weight"])
         mlp = [w[prefix + f"mlp.{role}_proj.weight"] for role in ("gate", "up", "down")]
-        (change,) = call("mlp", site + "mlp", [norm, *mlp], [hidden])
+        if lora and i == 0:
+            (change,) = call("lora_mlp", site + "mlp", [norm, *mlp, args[2], args[-2], args[-1]], [hidden])
+        else:
+            (change,) = call("mlp", site + "mlp", [norm, *mlp], [hidden])
         x = expect("arith.addf", [x, change], site + "output").result
-    (norm,) = call("rms", "final_norm", [x, w["norm.weight"]], [hidden])
+    norm = rms("final_norm", x, w["norm.weight"])
     (chosen,) = call("select", "readout", [norm, args[3]], [hidden])
     (logits,) = call("head", "tied_head", [chosen, embedding], [tensor("?", c.vocab_size)])
     expect("func.return", [logits, *outputs], "return")
+
+
+def segment_rms(x, weight, segments, *, eps):
+    # Preserve the same reduction shape as an independent unpadded call per segment.
+    return torch.cat([native.rms(x[None, l:r], weight, eps)[0] for l, r in pairwise(segments.tolist())])
 
 
 def mix(c, full, x, segments, past_splits, first, second, *params):
@@ -248,8 +269,11 @@ def frozen_config(c):
 
 
 class PackedModel:
-    def __init__(self, c, weights, *, generation=1):
+    def __init__(self, c, weights, *, generation=1, lora=False):
         require(type(generation) is int and generation > 0, "invalid generation")
+        require(type(lora) is bool, "expected boolean LoRA mode")
+        self.lora = lora
+        self.contract = model_ir.LORA if lora else model_ir.PACKED
         self.generation = generation
         self.c = c = frozen_config(c)
         self.schema = model_ir.schema(c)
@@ -267,7 +291,7 @@ class PackedModel:
             )
         self.weights = tuple(weights[k] for k in expected)
         self._identity = self.identity()
-        self.text = model_ir.program(c, packed=True)
+        self.text = model_ir.program(c, packed=True, lora=lora)
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {
             "torch.embed": F.embedding,
@@ -279,16 +303,23 @@ class PackedModel:
             "torch.select": lambda x, idx: x.index_select(0, idx),
             "torch.head": F.linear,
         }
+        if lora:
+            from lora import lora_mlp
+
+            adapters["torch.lora_mlp"] = lora_mlp
+            adapters["torch.segment_rms"] = partial(segment_rms, eps=c.rms_norm_eps)
         self.adapters = MappingProxyType(adapters)
         with ir.Context():
             module = ir.Module.parse(self.text)
-            verify_model(c, module)
+            verify_model(c, module, lora=lora)
             self._execute = lower(module, "extend", adapters)
         self.calls = 0
 
     def identity(self):
         # Inference tensors have no version counter. Their loader must own an immutable generation.
         return (
+            self.lora,
+            self.contract,
             self.generation,
             self.c,
             self.schema,
@@ -299,11 +330,16 @@ class PackedModel:
         require(self.identity() == self._identity, "stale model or weight generation")
 
     @torch.inference_mode()
-    def extend(self, frame, states, *, trace=None, execute=None):
+    def extend(self, frame, states, *, trace=None, execute=None, parameters=()):
         self.check_identity()
         frame.validate(self.c)
         batch = len(frame.segments) - 1
         check_slots(self.c, self.device, states, batch, frame.past_splits[-1])
+        require(len(parameters) == (2 if self.lora else 0), "wrong parameter arity")
+        if self.lora:
+            from lora import check_inputs
+
+            check_inputs(*parameters, batch, self.c, self.device)
         # Segment metadata remains on the host. No device-to-host index readback.
         self.calls += 1
         scores, *pending = (self._execute if execute is None else execute)(
@@ -314,6 +350,7 @@ class PackedModel:
             torch.tensor(frame.past_splits, dtype=torch.int64, device="cpu"),
             *self.weights,
             *states,
+            *parameters,
             trace=trace,
         )
         require(

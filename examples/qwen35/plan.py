@@ -6,7 +6,7 @@ from functools import partial
 from engine_ir import Engine
 from framework import Registry, Request
 from iree.compiler import ir
-from packed_binding import CATALOG, DEFAULT, build, catalog
+from packed_binding import CATALOG, DEFAULT, ROUTED, build, catalog
 from packed_model import require
 from rules import LIMIT, Rules
 
@@ -101,7 +101,8 @@ def bind_plan(text, model, registry: Registry | None = None):
         decl = symbols[symbol]
         require(
             decl.attributes["rsi.contract"].value == contract
-            and decl.attributes["rsi.impl"].value == DEFAULT
+            and decl.attributes["rsi.impl"].value == (ROUTED if model.lora else DEFAULT)
+            and model.lora == (impl == ROUTED)
             and impl in CATALOG,
             "model binding mismatch",
         )
@@ -130,6 +131,22 @@ class Plan:
     def __init__(self, engine, *, text=None, registry=None):
         require(isinstance(engine, Engine) and hasattr(engine.store, "pool"), "expected paged Engine")
         self.engine, self.model, self.store = engine, engine.model, engine.store
+        if self.model.lora:
+            require(hasattr(self.store, "parameters"), "missing adapter store")
+            if text is None:
+                from rules import MLIR
+
+                with ir.Context():
+                    template = ir.Module.parse((MLIR / "plan.mlir").read_text())
+                    (dispatch,) = [
+                        op
+                        for op in ir.SymbolTable(template.operation)["plan"].entry_block.operations
+                        if "rsi.bind" in op.attributes
+                    ]
+                    dispatch.attributes["rsi.symbol"] = ir.StringAttr.get("lora_mlp")
+                    dispatch.attributes["rsi.impl"] = ir.StringAttr.get(ROUTED)
+                    dispatch.attributes["rsi.operator"] = ir.StringAttr.get("qwen35.packed.lora_mlp@1")
+                    text = str(template)
         self.rules = Rules("plan.mlir", GUARD, text=text)
         self.registry, self.binding, self.bridges, self.scratch_bytes, self.events = bind_plan(
             self.rules.text, self.model, registry
@@ -174,6 +191,7 @@ class Plan:
         return (self.store.pool.data_ptr(), *(w.data_ptr() for w in self.model.weights))
 
     def capture_trace(self, table_base, workspace_base, *, generation=1, ready=True):
+        require(not self.model.lora, "dynamic parameter capture unsupported")
         require(not self.store._busy and not self.engine._scope, "capture while in flight")
         require(
             all(type(v) is int and 0 < v <= LIMIT for v in (table_base, workspace_base, generation))
@@ -196,6 +214,8 @@ class Plan:
     def choose(self, t, b, r, end, *, table_base=1, workspace_base=2, generation=1, layout_ok=True):
         self.validate()
         require(self._match(t) == self.selected, "implementation changed")
+        if self.model.lora:
+            return "dynamic-parameters"
         handle = self.capture
         stable = handle is not None and handle.bases == (table_base, workspace_base, *self._bases())
         ready = handle is not None and handle.ready and handle.generation == generation

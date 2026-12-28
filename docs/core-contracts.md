@@ -1,5 +1,7 @@
 # RFC 0015 · IR 核心契约与资源边界
 
+[RFC 0016](multi-lora.md) 用同一批不同权重的请求检验这里的核心约束。
+
 **第一组 P0，沿用原 ABI**　[总计划 #13](https://github.com/jiweibo/RSInfra/issues/13) · [模型](model-ir.md) · [状态](state-ir.md) · [一步执行](engine-ir.md) · [发布判据](rule-publication.md) · [绑定与证据](binding-evidence.md)
 
 ## 1. 一步推理需要什么承诺

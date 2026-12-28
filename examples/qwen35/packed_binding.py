@@ -8,12 +8,14 @@ import native
 from executor import lower
 from framework import Implementation, Registry, Request, materialize
 from iree.compiler import ir
+from lora import lora_mlp, project
 from packed_model import require, verify_model
 from torch.nn import functional as F
 
 SITE = "decoder.layers[0].mlp"
 CONTRACT = "qwen35.packed.mlp@1"
 DEFAULT = "torch.mlp"
+ROUTED = "torch.lora_mlp"
 UP_FIRST = "torch.mlp.up_first@1"
 
 
@@ -24,11 +26,15 @@ def up_first(x, gate, up, down):
     return F.linear(activated * projected, down)
 
 
-CATALOG = {DEFAULT: native.mlp, UP_FIRST: up_first}
+CATALOG = {DEFAULT: native.mlp, UP_FIRST: up_first, ROUTED: lora_mlp}
 
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def artifact_id(fn):
+    return sha(inspect.getsource(fn) + (inspect.getsource(project) if fn is lora_mlp else ""))
 
 
 def generate(model, name, rows=None):
@@ -41,19 +47,24 @@ def generate(model, name, rows=None):
     )
     target = "torch-" + model.device.type
     require(target in ("torch-cpu", "torch-cuda"), "unsupported packed target")
+    require(model.lora == (name == ROUTED), "incompatible parameter binding")
+    symbol = "lora_mlp" if model.lora else "mlp"
     with ir.Context():
         program = ir.Module.parse(model.text)
-        decl = ir.SymbolTable(program.operation)["mlp"]
+        decl = ir.SymbolTable(program.operation)[symbol]
+        contract = decl.attributes["rsi.contract"].value
         decl.attributes["rsi.impl"] = ir.StringAttr.get(name)
         decl.attributes["rsi.target"] = ir.StringAttr.get(target)
         decl.attributes["rsi.selected_site"] = ir.StringAttr.get(SITE)
-        decl.attributes["rsi.artifact"] = ir.StringAttr.get(sha(inspect.getsource(CATALOG[name])))
+        decl.attributes["rsi.artifact"] = ir.StringAttr.get(artifact_id(CATALOG[name]))
         decl.attributes["rsi.rows"] = ir.DenseI64ArrayAttr.get(sorted(rows or ()))
         text = "module {\n" + str(decl) + "\n}"
-    return Implementation(name, CONTRACT, SITE, "mlp", text, kind="native", target=target, rows=rows)
+    return Implementation(name, contract, SITE, symbol, text, kind="native", target=target, rows=rows)
 
 
 def catalog(model, rows=frozenset({1, 2, 3, 4})):
+    if model.lora:
+        return Registry(generate(model, ROUTED))
     return Registry(generate(model, DEFAULT), generate(model, UP_FIRST, rows))
 
 
@@ -70,15 +81,15 @@ def build(model, choice, rows):
     require(choice == generate(model, choice.id, choice.rows), "unapproved implementation source or ABI")
     with ir.Context(), ir.Location.unknown():
         program = ir.Module.parse(model.text)
-        verify_model(model.c, program)
+        verify_model(model.c, program, lora=model.lora)
         table = ir.SymbolTable(program.operation)
-        req = Request(CONTRACT, SITE, "mlp", rows, choice.target)
+        req = Request(choice.contract, SITE, choice.symbol, rows, choice.target)
         require(choice.mismatch(req) is None, "unsupported binding domain")
-        body = materialize(choice, req, {CONTRACT: str(table["mlp"].type)})
-        decl = ir.SymbolTable(body.operation)["mlp"]
+        body = materialize(choice, req, {choice.contract: str(table[choice.symbol].type)})
+        decl = ir.SymbolTable(body.operation)[choice.symbol]
         callable_ = CATALOG[choice.id]
         artifact = decl.attributes["rsi.artifact"].value
-        require(artifact == sha(inspect.getsource(callable_)), "artifact changed")
+        require(artifact == artifact_id(callable_), "artifact changed")
         decl.attributes["sym_name"] = ir.StringAttr.get("mlp_selected")
         program.body.append(decl.operation.clone())
         (site,) = [
@@ -92,15 +103,15 @@ def build(model, choice, rows):
         adapters = dict(model.adapters)
 
         # The selected declaration has a distinct symbol even when it names the baseline adapter.
-        def observed(x, gate, up, down):
+        def observed(x, gate, up, down, *dynamic):
             require(choice.rows is None or x.shape[0] in choice.rows, "dispatch outside domain")
-            value = callable_(x, gate, up, down)
+            value = callable_(x, gate, up, down, *dynamic)
             require(
                 value.shape == x.shape
                 and value.dtype == x.dtype
                 and value.device == x.device
                 and value.untyped_storage().data_ptr()
-                not in {v.untyped_storage().data_ptr() for v in (x, gate, up, down)},
+                not in {v.untyped_storage().data_ptr() for v in (x, gate, up, down, *dynamic)},
                 "invalid native return",
             )
             returned.append((choice.id, artifact, x.shape[0], value))
