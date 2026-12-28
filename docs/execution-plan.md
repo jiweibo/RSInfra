@@ -1,5 +1,7 @@
 # RFC 0011 · Execution Plan IR 的绑定、寿命和重放条件
 
+[RFC 0020](cuda-plan.md) 在原绑定与存储协议内增加 `graph.prepare@1` 和 `graph.submit@1`。本文的 `capture_trace` 仍只生成宿主轨迹。
+
 [RFC 0017](streams.md) 增加可选 `engine.streams@1`。Plan 绑定实际流和完成依赖，原 `plan.step@1` 继续用于静态资源检查和守卫。
 
 [RFC 0015](core-contracts.md) 直接检查事件依赖。[RFC 0016](multi-lora.md) 的动态参数实现使用独立的契约和 eager 绑定，禁止复用这里的单行 Graph 轨迹。

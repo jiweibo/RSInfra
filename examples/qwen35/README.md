@@ -1,5 +1,26 @@
 # Qwen3.5-0.8B 文本推理
 
+## 计划驱动的分段 CUDA Graph
+
+[设备计划与验收口径](../../docs/cuda-plan.md) 使用下文固定的 `MODEL`。CPU 独立执行捕获用的静态算子并对照 eager。单卡命令要求真实捕获和完整的七段提交，另用 Nsight Systems 验证两个步骤的设备记录。使用新目录，把计时与采集分开。
+
+```bash
+RSI_OPT="$PWD/build/native/rsi-opt" uv run --no-project --python 3.12 examples/qwen35/test_cuda_plan.py
+uv run --no-project --python 3.12 examples/qwen35/verify_cuda_plan.py "$MODEL" --device cpu --output build/cuda-plan-cpu
+python examples/qwen35/verify_cuda_plan.py "$MODEL" --device cuda --repeat 16 --output build/cuda-plan-gpu
+bash examples/qwen35/trace_plan.sh "$MODEL" build/plan-trace
+```
+
+## 独立 Draft 与 Target
+
+[通用推测执行](../../docs/speculation.md) 复用原 `Session.trial`。小分布测试独立验证修正采样。真实运行使用下文固定的 `MODEL`，分别记录给定草稿、真实 Qwen 候选和单项采样，输出目录需要尚未创建。
+
+```bash
+RSI_OPT="$PWD/build/native/rsi-opt" uv run --no-project --python 3.12 examples/qwen35/test_speculate.py
+uv run --no-project --python 3.12 examples/qwen35/verify_speculate.py "$MODEL" --device cpu --output build/spec-cpu
+python examples/qwen35/verify_speculate.py "$MODEL" --device cuda --output build/spec-gpu
+```
+
 ## 两进程交接
 
 [Placement 与状态交接](../../docs/transfer.md) 使用同机 `spawn`，每个进程独立加载固定权重、建立参数表和分页池。按下文准备 `MODEL` 后在仓库根目录运行。需为两个模型副本和临时快照预留内存。CUDA 模式只暴露一张获分配的 GPU。
