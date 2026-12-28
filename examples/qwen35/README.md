@@ -25,6 +25,19 @@ python examples/qwen35/check_engine.py build/engine-cpu
 
 在准备好的单卡环境中，用 `python examples/qwen35/verify_engine.py "$MODEL" --device cuda --output build/engine-gpu` 单独核对混合批，不需要编译新 kernel。验证命令要求新的输出目录。原有 `generate.py`、`check.sh gpu` 和下文 Graph 实验继续使用单请求路径。
 
+## 复现四层贯穿用例
+
+[存储](../../docs/storage.md)、[调度](../../docs/scheduling.md)、[执行计划](../../docs/execution-plan.md)与[前缀及试算](../../docs/prefix-spec.md)的验收从同一份模型生成 18 轮实际记录。先按下节准备固定权重，输出目录每次使用新名称。GPU 分支在已经分配单卡且安装了下节依赖的环境运行。
+
+```bash
+uv run --no-project --python 3.12 examples/qwen35/test_schedule.py --trace
+uv run --no-project --python 3.12 examples/qwen35/verify_flow.py "$MODEL" --output build/flow-cpu
+python3.12 examples/qwen35/check_flow.py build/flow-cpu --rsi-opt build/native/rsi-opt
+python examples/qwen35/verify_flow.py "$MODEL" --device cuda --output build/flow-gpu
+```
+
+`check_flow.py` 可省略 `--rsi-opt` 做纯记录检查。真实数据移动为页池与连续张量的复制，注意力仍读连续张量，Graph 表示按事件解释的计划。对照使用独立单请求执行器与 Transformers，核对结果、所有状态和续跑。当前没有混合批的性能结论。
+
 ## 复现
 
 在仓库根目录执行。使用已分配的一张 GPU。脚本要求只暴露这一张卡，至少剩余 10 GiB，PyTorch allocator 上限设为该卡容量的 8%。该限制按 H20 设置。小显存设备需另行评估。

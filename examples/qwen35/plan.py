@@ -1,0 +1,237 @@
+"""RFC 0011. Plan binding and Graph trace validation. Real model launches are always eager."""
+
+from dataclasses import dataclass
+
+from engine_ir import Engine
+from framework import Implementation, Registry, Request
+from iree.compiler import ir
+from packed_model import require
+from rules import LIMIT, Rules
+
+GUARD = {"guard": ("plan.guard@1", "(index, index, index, index, i1, i1, i1) -> i1")}
+EVENTS = (
+    ("reserve", "acquire.lease"),
+    ("gather", "read.view"),
+    ("dispatch", "produce.updates"),
+    ("scatter", "write.private"),
+    ("complete", "wait.stream"),
+    ("resolve", "consume.delta"),
+)
+
+
+def verify_memory(regions):
+    required = {"input": (0, 3), "hidden": (1, 4), "staging": (3, 5)}
+    live = []
+    for record in regions:
+        name, space = record["name"].value, record["space"].value
+        start, size, lo, hi = [record[key].value for key in ("offset", "bytes", "begin", "end")]
+        require(
+            space == "device"
+            and name in required
+            and size >= 8192
+            and start >= 0
+            and start % 256 == 0
+            and start + size <= LIMIT
+            and 0 <= lo < hi <= 6,
+            "invalid scratch binding",
+        )
+        first, last = required.pop(name)
+        require(lo <= first and last <= hi, "premature release")
+        for a, b, c, d in live:
+            require(hi <= c or d <= lo or b <= start or start + size <= a, "live buffer overlap")
+        live.append((start, start + size, lo, hi))
+    require(not required, "missing scratch")
+    return max(end for _, end, _, _ in live)
+
+
+def bind_plan(text, model, registry=None):
+    with ir.Context():
+        module = ir.Module.parse(text)
+        module.operation.verify()
+        table = ir.SymbolTable(module.operation)
+        fn = table["plan"]
+        attrs = fn.attributes
+        require(
+            attrs["rsi.contract"].value == "plan.step@1"
+            and attrs["rsi.target"].value == "torch"
+            and attrs["rsi.layout"].value == "storage.scatter@1"
+            and len(fn.body.blocks) == 1
+            and str(fn.type) == "(index) -> index"
+            and table["event"].is_external
+            and table["event"].attributes["rsi.contract"].value == "plan.event@1",
+            "plan ABI mismatch",
+        )
+        scratch = verify_memory(attrs["rsi.scratch"])
+        bridges = tuple(attrs["rsi.segments"])
+        require(
+            bridges == tuple(i for i, k in enumerate(model.c.layer_types) if k == "full_attention"),
+            "invalid attention bridges",
+        )
+        *ops, ret = fn.entry_block.operations
+        token = fn.arguments[0]
+        require(len(ops) == len(EVENTS), "missing effect")
+        for op, (name, effect) in zip(ops, EVENTS, strict=True):
+            require(
+                op.operation.name == "func.call"
+                and op.attributes["callee"].value == "event"
+                and op.attributes["rsi.site"].value == name
+                and op.attributes["rsi.effect"].value == effect
+                and list(op.operands) == [token]
+                and len(list(op.result.uses)) == 1,
+                f"missing dependency at {name}",
+            )
+            token = op.result
+        require(
+            ret.operation.name == "func.return" and list(ret.operands) == [token], "wrong completion token"
+        )
+        dispatch = ops[2].attributes
+        site, symbol, contract, impl = [
+            dispatch["rsi." + k].value for k in ("bind", "symbol", "operator", "impl")
+        ]
+        program = ir.Module.parse(model.text)
+        symbols = ir.SymbolTable(program.operation)
+        matches = [
+            o
+            for o in symbols["extend"].entry_block.operations
+            if "rsi.site" in o.attributes and o.attributes["rsi.site"].value == site
+        ]
+        require(len(matches) == 1 and matches[0].attributes["callee"].value == symbol, "unknown model site")
+        decl = symbols[symbol]
+        require(
+            decl.attributes["rsi.contract"].value == contract and decl.attributes["rsi.impl"].value == impl,
+            "model binding mismatch",
+        )
+        target = "torch-" + model.device.type
+        if registry is None:
+            registry = Registry(
+                Implementation(
+                    "torch.mlp",
+                    "qwen35.packed.mlp@1",
+                    "decoder.layers[0].mlp",
+                    "mlp",
+                    str(decl),
+                    kind="native",
+                    target=target,
+                )
+            )
+        return (
+            registry,
+            (contract, site, symbol, target, impl),
+            bridges,
+            scratch,
+            tuple(op.attributes["rsi.site"].value for op in ops),
+        )
+
+
+@dataclass(frozen=True)
+class Capture:
+    bases: tuple
+    generation: int
+    ready: bool
+
+
+class Plan:
+    """Guard a reusable trace, then run the actual Engine exactly once without a retry handler."""
+
+    def __init__(self, engine, *, text=None, registry=None):
+        require(isinstance(engine, Engine) and hasattr(engine.store, "pool"), "expected paged Engine")
+        self.engine, self.model, self.store = engine, engine.model, engine.store
+        self.rules = Rules("plan.mlir", GUARD, text=text)
+        self.registry, self.binding, self.bridges, self.scratch_bytes, self.events = bind_plan(
+            self.rules.text, self.model, registry
+        )
+        self.version = self._version()
+        self.selected = self._match(1)
+        self.capture = None
+        self.traces = []
+
+    def _match(self, t):
+        contract, site, symbol, target, impl = self.binding
+        request = Request(contract, site, symbol, t, target)
+        candidates = [
+            x
+            for x in self.registry.matching(request, [])
+            if x.id == impl and x.symbol == symbol and x.kind == "native"
+        ]
+        require(len(candidates) == 1, "unavailable implementation")
+        return candidates[0]
+
+    def _version(self):
+        return (
+            self.model.digest,
+            self.engine.digest,
+            self.rules.digest,
+            self.store.rules.digest,
+            self.model._execute,
+            self.engine._run,
+            self.model.device,
+        )
+
+    def _bases(self):
+        return (self.store.pool.data_ptr(), *(w.data_ptr() for w in self.model.weights))
+
+    def capture_trace(self, table_base, workspace_base, *, generation=1, ready=True):
+        require(not self.store._busy and not self.engine._scope, "capture while in flight")
+        require(
+            all(type(v) is int and 0 < v <= LIMIT for v in (table_base, workspace_base, generation))
+            and table_base != workspace_base,
+            "invalid capture bases",
+        )
+        self.capture = Capture((table_base, workspace_base, *self._bases()), generation, ready)
+
+    def choose(self, t, b, r, end, *, table_base=1, workspace_base=2, generation=1, layout_ok=True):
+        require(
+            self.engine.model is self.model
+            and self.engine.store is self.store
+            and self._version() == self.version,
+            "stale plan, rebind before dispatch",
+        )
+        require(self._match(t) == self.selected, "implementation changed")
+        handle = self.capture
+        stable = handle is not None and handle.bases == (table_base, workspace_base, *self._bases())
+        ready = handle is not None and handle.ready and handle.generation == generation
+        replay = self.rules.guard(t, b, r, end, stable, ready, layout_ok)
+        require(
+            not replay or (t == b == r == 1 and end <= 64 and stable and ready and layout_ok),
+            "unsafe replay",
+        )
+        if replay:
+            return "trace-replay"
+        if not ready:
+            return "not-captured"
+        if not stable:
+            return "address-changed"
+        if not layout_ok:
+            return "graph-layout"
+        return "shape-or-capacity"
+
+    def step(self, work, readouts, *, decide=None, **guards):
+        work, readouts = tuple(work), tuple(readouts)
+        require(work, "empty dispatch")
+        t = sum(len(x.tokens) for x in work)
+        mode = self.choose(
+            t, len(work), len(readouts), max(x.view.length + len(x.tokens) for x in work), **guards
+        )
+        trace = {
+            "guard": mode,
+            "backend": "torch-eager",
+            "impl": self.selected.id,
+            "events": [],
+            "graph_trace": [],
+        }
+        self.traces.append(trace)
+        if mode == "trace-replay":
+            for i, layer in enumerate(self.bridges):
+                trace["graph_trace"].extend((f"segment.{i}", f"context.{layer}"))
+            trace["graph_trace"].append(f"segment.{len(self.bridges)}")
+        # The trace describes the plan. Engine.step owns the actual effects and completion fence.
+        before = self.model.calls
+        try:
+            output = self.engine.step(work, readouts, decide=decide)
+        except Exception:
+            trace["events"].append("abort")
+            raise
+        finally:
+            trace["calls"] = self.model.calls - before
+        trace["events"].extend(self.events)
+        return output

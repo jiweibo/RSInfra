@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -274,7 +275,7 @@ int main(int argc, char **argv) {
   DialectRegistry registry;
   registry.insert<rsi::RSIDialect, func::FuncDialect, affine::AffineDialect,
                   arith::ArithDialect, linalg::LinalgDialect, math::MathDialect,
-                  tensor::TensorDialect, scf::SCFDialect>();
+                  memref::MemRefDialect, tensor::TensorDialect, scf::SCFDialect>();
   PassRegistration<rsi::VerifyProgram>();
   registerTransformsPasses();
   return failed(MlirOptMain(argc, argv, "RSI model verifier\n", registry));

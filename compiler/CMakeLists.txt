@@ -24,7 +24,7 @@ add_public_tablegen_target(RSIIncGen)
 add_executable(rsi-opt rsi-opt.cpp)
 add_dependencies(rsi-opt RSIIncGen)
 target_link_libraries(rsi-opt PRIVATE MLIROptLib MLIRFuncDialect MLIRArithDialect
-  MLIRAffineDialect MLIRTensorDialect MLIRMathDialect MLIRLinalgDialect MLIRSCFDialect
+  MLIRAffineDialect MLIRTensorDialect MLIRMemRefDialect MLIRMathDialect MLIRLinalgDialect MLIRSCFDialect
   MLIRSideEffectInterfaces MLIRTransforms)
 
 enable_testing()
