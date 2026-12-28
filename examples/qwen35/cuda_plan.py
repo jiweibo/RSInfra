@@ -374,12 +374,31 @@ class CudaPlan(Plan):
             self.image.ready = False
             self.image = None
 
+    def supports_placement(self, view):
+        db = self.store
+        if type(db) in (PagedStore, AdapterStore):
+            return True
+        from transfer import PlacedStore
+
+        if type(db) is not PlacedStore or db.role != "decode":
+            return False
+        arrival = db.arrivals.get(view.seq)
+        # No imported executable or address is valid here. Only a locally claimed
+        # destination may prepare an image. PlacedStore.acquire still checks the token.
+        return bool(
+            arrival
+            and arrival.published
+            and arrival.claimed
+            and view.epoch == arrival.history.view.epoch + 1
+            and db.adapter(view) is arrival.adapter
+        )
+
     @torch.inference_mode()
     def prepare(self, view):
         self.validate()
         self.store._check_view(view)
         require(self.image is None and self.engine._scope is None and not self.store._busy, "busy capture")
-        require(type(self.store) in (PagedStore, AdapterStore), "unsupported placement")
+        require(self.supports_placement(view), "unsupported placement")
         require(self.store.layout[:2] == self.recipe.layout, "unsupported capture layout")
         require(self._match(1) == self.selected, "implementation changed")
         if self.model.device.type != "cuda":
@@ -427,7 +446,7 @@ class CudaPlan(Plan):
         require(self._match(t) == self.selected, "implementation changed")
         view = work[0].view
         end = view.length + t
-        if type(db) not in (PagedStore, AdapterStore):
+        if not self.supports_placement(view):
             return "placement"
         if db.layout[:2] != self.recipe.layout:
             return "graph-layout"

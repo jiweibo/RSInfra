@@ -1,5 +1,7 @@
 # RFC 0020 · 从 Execution Plan 到分段 CUDA Graph
 
+[RFC 0022](feature-matrix.md) 增加受限的 Decode 端入口。目标进程完成安装并领取首项后，按本地布局重新绑定。原许可、参数代次、实际输入和地址检查继续生效。已验证 CPU 的恢复、静态张量和回退，设备验收仍待完成。
+
 **第三组 P1，可选设备计划**　[总计划 #13](https://github.com/jiweibo/RSInfra/issues/13) · [Plan](execution-plan.md) · [站点绑定](binding-evidence.md) · [状态](state-ir.md) · [参数](multi-lora.md) · [异步完成](streams.md) · [单请求实验](qwen35-decode.md)
 
 ## 1. 一个固定入口，三种证据
