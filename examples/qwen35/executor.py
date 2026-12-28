@@ -22,7 +22,7 @@ class Cache:
     tensors: tuple
 
 
-def lower(module, name, adapters, stack=()):
+def lower(module, name, adapters, stack=(), *, overrides=None):
     """Resolve static calls and SSA operands at bind time. No source eval or HF forward."""
     if name in stack:
         raise ValueError(f"recursive call to @{name}")
@@ -30,7 +30,13 @@ def lower(module, name, adapters, stack=()):
     if fn.is_external:
         if "rsi.native" not in fn.attributes:
             raise ValueError(f"unbound @{name}")
-        return adapters[fn.attributes["rsi.impl"].value]
+        impl = fn.attributes["rsi.impl"].value
+        if overrides is not None and name in overrides:
+            expected, entry = overrides[name]
+            if expected != impl:
+                raise ValueError("bound symbol and adapter disagree")
+            return entry
+        return adapters[impl]
     slots = {arg: i for i, arg in enumerate(fn.arguments)}
     steps = []
     for view in fn.entry_block.operations:
@@ -41,7 +47,9 @@ def lower(module, name, adapters, stack=()):
             outputs = inputs
             break
         if op.name == "func.call":
-            impl = lower(module, op.attributes["callee"].value, adapters, (*stack, name))
+            impl = lower(
+                module, op.attributes["callee"].value, adapters, (*stack, name), overrides=overrides
+            )
             site = op.attributes["rsi.site"].value
         elif op.name in ("arith.addf", "arith.mulf"):
             impl = torch.add if op.name == "arith.addf" else torch.mul

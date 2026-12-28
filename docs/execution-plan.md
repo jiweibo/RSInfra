@@ -1,5 +1,7 @@
 # RFC 0011 · Execution Plan IR 的绑定、寿命和重放条件
 
+关于 v1 的站点检查，下文保留初版设计。[RFC 0014](binding-evidence.md) 已将第 0 层 MLP 的 Registry 选择接入特化后的实际派发，新增真实返回和候选产物核对。七段 Graph 依旧只作轨迹验证。
+
 **P1 规范、可执行守卫与轨迹参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [公共接口和页布局](storage.md) · [轮次表](scheduling.md) · [实现选择](mlir-model-compiler.md) · [原有单行 Graph](qwen35-decode.md) · [缓存与推测验收](prefix-spec.md)
 
 ## 1. 哪些决定可以复用

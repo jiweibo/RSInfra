@@ -1,5 +1,18 @@
 # Qwen3.5-0.8B 文本推理
 
+## 复现审查修订
+
+按下节准备环境和固定快照。先读 [RFC 0013](../../docs/rule-publication.md) 的发布判据和 [RFC 0014](../../docs/binding-evidence.md) 的实调验收矩阵。下列命令在仓库根目录执行，输出目录必须是新目录。
+
+```bash
+uv run --no-project --python 3.12 examples/qwen35/verify_revision.py "$MODEL" --device cpu --output build/revision-cpu
+python3.12 examples/qwen35/check_evidence.py --flow build/revision-cpu/candidate
+# 在准备好且已获分配的单卡环境中执行
+python examples/qwen35/verify_revision.py "$MODEL" --device cuda --output build/revision-gpu
+```
+
+新入口分别保存 `negative.json`、`baseline/`、`candidate/`、`replay/`、`continuous/`。单独运行 `verify_flow.py` 时可选择 `--implementation torch.mlp.up_first@1`。`--replay` 指向先前同设备、同实现的 v2 目录，执行器会从可信源码重新绑定并核对结果。
+
 [架构](../../README.md) · [HF 导入契约](../../docs/hf-import.md) · [原有 CPU 与方言实验](../mlir/README.md)
 
 在 NVIDIA H20 上，`generate.py` 已用官方权重完成单请求 BF16 文本生成。输入 `请只用一句话回答：中国的首都是哪里？` 得到 `北京。`，输出 ID 为 `[98116, 1710, 248046]`，末项是 `<|im_end|>`。`verify.py` 另行加载 Transformers 模型作为独立参考。

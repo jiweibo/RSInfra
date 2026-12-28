@@ -1,5 +1,9 @@
 # RFC 0012 · 完整前缀命中与推测验收
 
+当前 [RFC 0014](binding-evidence.md) 定义 v2 证据格式、真实站点检查与重放入口。旧版结果继续由原版本检查，不能作为新版实调凭据。
+
+当前规则与发布行为以 [RFC 0013](rule-publication.md) 为准。试算与重放必须经 Session 准入，取消会同步更新等待队列和历史。
+
 **P1 规范与确定性参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [共同术语与接口图](storage.md) · [逐轮调度表](scheduling.md) · [计划与依赖](execution-plan.md) · [模型入口](model-ir.md) · [状态组](state-ir.md) · [Engine 步骤](engine-ir.md)
 
 ## 1. 设计目标

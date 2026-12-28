@@ -22,10 +22,14 @@ def queue(model, pages=13, **options):
 
 
 def replay(model):
-    s = queue(model)
+    from plan import Plan
+    from prefix_spec import Session
+
+    sess = Session(Plan(queue(model).engine))
+    s = sess.scheduler
     db = s.store
     for seq, n in (("A", 7), ("B", 32)):
-        s.submit(db.open(seq), range(n))
+        s.submit(sess.open(seq), range(n))
         while s.waiting:
             if not s.tick():
                 raise RuntimeError("unexpected resource stall")
@@ -39,15 +43,24 @@ def replay(model):
         return item.view.length + len(item.tokens)
 
     s.tick(decide=accept)
-    s.submit(db.open("C", branch=db.view("A")), (11,), kind="decode")
+    sess.remember("A")
+    view, _ = sess.branch("C", tuple(range(10)), (4, 3, 3))
+    s.submit(view, (11,), kind="decode")
     s.tick()
-    s.submit(db.view("C"), (12, 13, 14, 15), kind="trial")
-    s.tick()  # Only one page free. This trial needs two.
+    # Prepare a reproducible proposal outside the measured schedule, without publishing state.
+    view = db.view("C")
+    draft = [sess.current("C").prediction]
+    for _ in range(2):
+        f = Frame.pack((tuple(draft),), (view.length,), (len(draft) - 1,))
+        scores, _ = model.extend(f, db.snapshot(view))
+        draft.append(scores.argmax().item())
+    trial = sess.trial("C", (*draft[:2], (draft[2] + 1) % model.c.vocab_size, 15))
+    trial.tick()  # Only one page free. This trial needs two.
     db.close(db.view("B"))
-    s.tick(limit=3)  # Indivisible work still needs four rows.
-    s.tick(decide=lambda *_: None)
-    s.submit(db.view("C"), (12, 13), kind="replay")
-    s.tick()
+    trial.tick(limit=3)  # Indivisible work still needs four rows.
+    trial.tick()
+    trial.tick()
+    sess.clear()
     return s
 
 

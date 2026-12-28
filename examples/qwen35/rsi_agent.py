@@ -63,13 +63,114 @@ def finalize(path, result):
     write(path, {"record": result, "sha256": digest(canonical(result))})
 
 
+def capture_witness(original, prepared, prompt):
+    """Separate from timing. Observe the return of the generated wrapper, not its requested name."""
+    model = prepared["model"]
+    runner = prepared.get("run")
+    logits, cache = original.extend(prompt)
+    token = logits[:, -1].argmax(-1, keepdim=True)
+    expected = original.extend(token, cache)
+    calls = []
+    sites = []
+
+    def watch(frame, event, result):
+        if (
+            event == "return"
+            and runner is not None
+            and frame.f_code is runner.__code__
+            and isinstance(result, tuple)
+            and len(result) == 2
+        ):
+            calls.append(1)
+
+    def observe(site, args, result):
+        if site.endswith(".linear_attention"):
+            sites.append(site + ".update_readout")
+
+    old = sys.getprofile()
+    if hasattr(model, "fusion_calls"):
+        model.fusion_calls.clear()
+    try:
+        sys.setprofile(watch)
+        actual = model.extend(token, cache, observe)
+    finally:
+        sys.setprofile(old)
+    fusion.same_step(actual, expected)
+    return {
+        "site": fusion.SITE,
+        "layers": sites,
+        "wrapper_returns": len(calls),
+        "actual": dict(getattr(model, "fusion_calls", {})),
+        "slots": len(actual[1].tensors),
+        "token": actual[0].argmax().item(),
+    }
+
+
+def verify_witness(row, folder):
+    name = row["id"]
+    trial = row["trial"]
+    w = row["witness"]
+    chosen = trial["selected"]
+    expected = [f"decoder.layers[{i}].linear_attention.update_readout" for i in range(24) if i % 4 != 3]
+    if (
+        trial["requested"] != name
+        or trial["site"] != fusion.SITE
+        or trial["contract"] != fusion.CONTRACT
+        or trial["mode"] != "eager"
+        or trial["target"] != "cpu"
+        or w["site"] != fusion.SITE
+        or w["layers"] != expected
+        or w["slots"] != 48
+        or w["wrapper_returns"] != (18 if chosen == name else 0)
+        or chosen not in (name, SPLIT, "original")
+        or w["actual"] != ({} if chosen == "original" else {chosen: 18})
+    ):
+        raise ValueError("wrong trial site, fallback or actual return")
+    if row["status"] == "measured" and (chosen != name or trial["backend"] != "iree-llvm-cpu"):
+        raise ValueError("fallback cannot be measured as candidate")
+    if row["status"] in ("rejected_numeric", "rejected_structure", "rejected_build") and chosen == name:
+        raise ValueError("rejection contradicts executed binding")
+    if (
+        read(folder / "proposal.json") != row["proposal"]
+        or digest((folder / "payload.mlir").read_bytes()) != row["source_sha256"]
+    ):
+        raise ValueError("proposal artifact mismatch")
+    if row.get("vmfb_sha256") != file_hash(folder / "update_readout.vmfb"):
+        raise ValueError("VMFB artifact mismatch")
+    if chosen == name:
+        if (
+            not row.get("vmfb_sha256")
+            or not row.get("dispatch_sha256")
+            or row["dispatch_sha256"]
+            != file_hash(folder / "lowering/module_update_readout_dispatch_0.mlir")
+        ):
+            raise ValueError("missing or wrong dispatch artifact")
+        for key in (name, SPLIT):
+            if row["bound_sha256"][key] != file_hash(folder / (key + ".mlir")):
+                raise ValueError("bound program mismatch")
+    if row["status"] == "measured":
+        active = row["events"][-1]["binding"]
+        if (
+            active not in (SPLIT, name)
+            or row["active_calls"] != {active: 18}
+            or (active == name and not row["decision"]["accept"])
+        ):
+            raise ValueError("wrong final binding evidence")
+
+
+def file_hash(path):
+    return digest(path.read_bytes()) if path.is_file() else None
+
+
 def audit(path, context):
     """Validate a record. Its paths, prior selections, and compiled bytes never drive execution."""
     envelope = read(path)
     data = envelope["record"]
     if set(envelope) != {"record", "sha256"} or envelope["sha256"] != digest(canonical(data)):
         raise ValueError("invalid experiment digest")
-    if data["format"] != "rsinfra.experiment.v1" or canonical(data["context"]) != canonical(context):
+    if data["format"] not in ("rsinfra.experiment.v1", "rsinfra.experiment.v2") or canonical(
+        data["context"]
+    ) != canonical(context):
         raise ValueError("model, environment, contract, policy or sources changed")
     attempts = data["attempts"]
     if not 1 <= len(attempts) <= POLICY["max_trials"]:
@@ -90,6 +191,10 @@ def audit(path, context):
             (schedule or "").encode()
         ):
             raise ValueError("generated MLIR or schedule mismatch")
+        if data["format"] == "rsinfra.experiment.v2":
+            verify_witness(row, path.parent / f"trial-{i + 1}")
+        elif row["status"] == "measured":
+            raise ValueError("legacy measurement has no verified execution witness")
         if row["status"] == "measured":
             if row["trial"]["selected"] != name or obj["axis"] == "counterexample":
                 raise ValueError("unverified timed binding")
@@ -105,6 +210,12 @@ def audit(path, context):
     if data["strategy"] == "feedback" and propose(data["observations"], attempts)[0] is not None:
         raise ValueError("incomplete search")
     last = attempts[-1]
+    if (
+        data["format"] == "rsinfra.experiment.v2"
+        and last["status"] == "measured"
+        and last["events"][-1]["binding"] != data["selected"]
+    ):
+        raise ValueError("final selection mismatch")
     if data["selected"] != SPLIT and not (
         data["selected"] == last["id"] and last["status"] == "measured" and last["decision"]["accept"]
     ):
@@ -150,6 +261,9 @@ def run_trial(original, hf, tok, prompts, obj, directory, row):
     )
     row["preparation_ms"] = (perf_counter_ns() - start) / 1e6
     trial = row["trial"] = prepared["record"]
+    row["witness"] = capture_witness(original, prepared, prompts[1])
+    row["vmfb_sha256"] = file_hash(directory / "update_readout.vmfb")
+    row["dispatch_sha256"] = file_hash(directory / "lowering/module_update_readout_dispatch_0.mlir")
     if trial["selected"] != name:
         reason = trial["reason"]
         if "FP32 mismatch" in reason:
@@ -168,7 +282,6 @@ def run_trial(original, hf, tok, prompts, obj, directory, row):
     experiment = Experiment(baseline)
     models = {SPLIT: baseline, name: candidate}
     row["bound_sha256"] = {k: digest(m.bound[1].encode()) for k, m in models.items()}
-    row["vmfb_sha256"] = digest((directory / "update_readout.vmfb").read_bytes())
     print(name, "built", trial["dispatch"], flush=True)
     start = perf_counter_ns()
     try:
@@ -234,7 +347,7 @@ def main():
     else:
         history = read(Path(__file__).with_name("rsi_observations.json"))
     result = {
-        "format": "rsinfra.experiment.v1",
+        "format": "rsinfra.experiment.v2",
         "context": context,
         "observations": history,
         "strategy": "single" if single else "feedback",
@@ -268,7 +381,17 @@ def main():
 
         def signature(data):
             return [
-                (a["source_sha256"], a.get("bound_sha256"), a.get("cases"), a.get("continuous"))
+                (
+                    a["id"],
+                    a["status"],
+                    a["source_sha256"],
+                    a["schedule_sha256"],
+                    a.get("dispatch_sha256"),
+                    a.get("bound_sha256"),
+                    a.get("witness"),
+                    a.get("cases"),
+                    a.get("continuous"),
+                )
                 for a in data["attempts"]
             ]
 

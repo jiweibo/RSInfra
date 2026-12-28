@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 
+from acceptance import Proposal, Ticket
 from packed_model import require
 from rules import Rules
 from schedule import Scheduler
@@ -34,13 +35,25 @@ class Session:
         self.ledger = {}
         self.entries = {}
         self.scheduler = Scheduler(self)
-        self.pending = None
+        self.pending = self.ticket = None
+        require(self.store.on_invalidate is None, "store already has a session")
+        self.store.on_invalidate = self._invalidate
+
+    def _invalidate(self, view, new):
+        self.scheduler.waiting = [r for r in self.scheduler.waiting if r.work.view is not view]
+        if view.seq in self.ledger and self.ledger[view.seq].view is view:
+            old = self.ledger.pop(view.seq)
+            if new is not None:
+                self.ledger[view.seq] = replace(old, view=new)
+        if self.pending is not None and self.pending.base.view is view:
+            self.pending.phase = "cancelled"
+            self.pending = self.ticket = None
 
     def identity(self):
-        # Borrowed weights are immutable in this model generation. Include their object identities.
+        self.plan.validate()
         return (
             self.model.digest,
-            tuple(id(t) for t in self.model.weights),
+            (self.model.generation, tuple(id(t) for t in self.model.weights)),
             "text.zero-based.causal",
             self.store.rules.digest,
             "qwen35.stage@1",
@@ -58,13 +71,25 @@ class Session:
         return view
 
     def step(self, work, readouts, *, decide=None):
-        if self.pending is not None:
-            require(
-                self.pending.running and len(work) == 1 and work[0].view is self.pending.base.view,
-                "trial requires its own verifier",
-            )
+        for item in work:
+            if item.ticket is not None:
+                require(
+                    self.pending is not None
+                    and self.pending.running
+                    and self.ticket is item.ticket
+                    and len(work) == 1
+                    and decide is not None,
+                    "trial requires its own verifier",
+                )
+            else:
+                require(self.ticket is None or self.ticket.view is not item.view, "reserved trial view")
         bases = [self.current(x.view.seq) for x in work]
-        result = self.plan.step(work, readouts, decide=decide)
+        require(self.engine._authorized is None, "nested authorization")
+        self.engine._authorized = work[0].ticket
+        try:
+            result = self.plan.step(work, readouts, decide=decide)
+        finally:
+            self.engine._authorized = None
         offset = 0
         for item, base in zip(work, bases, strict=True):
             offset += len(item.tokens)
@@ -136,82 +161,100 @@ class Session:
 
 
 class Trial:
-    """Drive one indivisible trial, then optionally a separately budgeted replay."""
+    """An isolated greedy proposal. The Engine independently checks every decision before finish."""
 
     def __init__(self, session, seq, draft, can_replay):
+        require(session.pending is None and not session.scheduler.running, "busy scheduler")
         self.session = session
         self.base = session.current(seq)
         require(self.base.prediction is not None, "need verified previous prediction")
-        self.draft = draft
-        self.can_replay = can_replay
-        self.phase = "trial"
-        self.scores = None
-        self.accepted = self.next_input = None
-        require(not session.scheduler.waiting and session.pending is None, "busy scheduler")
+        require(type(can_replay) is bool, "invalid recovery capability")
         self.running = False
-        session.scheduler.submit(self.base.view, draft, kind="trial")
+        self.phase = "trial"
+        self.scores = self.accepted = self.next_input = None
+        self._queue(Ticket(self.base.view, draft, self.base.prediction, can_replay))
+
+    def _queue(self, ticket):
+        session = self.session
+        self._ticket = session.ticket = ticket
+        try:
+            session.scheduler._enqueue(ticket.view, ticket.tokens, self.phase, True, False, ticket)
+        except Exception:
+            session.ticket = None
+            raise
         session.pending = self
 
+    def _release(self):
+        s = self.session
+        s.scheduler.waiting = [r for r in s.scheduler.waiting if r.work.ticket is not self._ticket]
+        if s.pending is self:
+            s.ticket = s.pending = None
+
     def tick(self, *, limit=None, cancel=False):
-        require(self.phase in ("trial", "replay"), "consumed trial")
-        scheduler = self.session.scheduler
-        rules = self.session.rules
-        view = self.base.view
-        require(
-            len(scheduler.waiting) == 1
-            and scheduler.waiting[0].work.view is view
-            and scheduler.waiting[0].kind == self.phase,
-            "expected isolated pending trial",
-        )
-        require(self.session.current(view.seq) is self.base, "stale proposal")
+        require(self.phase in ("trial", "replay") and not self.running, "consumed trial or stale history")
+        session = self.session
+        ticket = self._ticket
+        view = ticket.view
         outcome = []
 
         def decide(item, scores):
+            require(
+                session.ticket is ticket
+                and self.running
+                and session.pending is self
+                and not outcome
+                and session.current(view.seq) is self.base
+                and item.ticket is ticket,
+                "stale proposal",
+            )
             self.scores = scores.detach().clone()
             if cancel:
-                self.session.store.cancel(view)
-            if self.phase == "replay":
-                outcome.append((0, not cancel))
-                return None if cancel else view.length + self.accepted
-            target = [self.base.prediction, *scores.argmax(-1).tolist()]
-            accepted, active = 0, True
-            for i, token in enumerate(self.draft):
-                accepted, active = rules.compare(token, target[i], accepted, active)
-            self.accepted = accepted
-            publish, replay, end, emit = rules.resolve(
-                view.length, len(self.draft), accepted, cancel, self.can_replay
-            )
-            require(
-                0 <= accepted <= len(self.draft)
-                and (not publish or accepted == len(self.draft))
-                and (not replay or replay == accepted < len(self.draft))
-                and (not cancel or not emit),
-                "unsafe speculative decision",
-            )
-            outcome.append((replay, emit))
-            return end if publish else None
+                session.scheduler.cancel(view)
+            k = len(ticket.tokens)
+            targets = [ticket.first, *scores.argmax(-1).tolist()]
+            if ticket.replay:
+                a = k
+                publish, replay, end, emit = not cancel, 0, view.length + (0 if cancel else k), not cancel
+            else:
+                a, active = 0, True
+                for i, token in enumerate(ticket.tokens):
+                    a, active = session.rules.compare(token, targets[i], a, active)
+                publish, replay, end, emit = session.rules.resolve(
+                    view.length, k, a, cancel, ticket.can_replay
+                )
+            next_token = targets[-1] if publish else ticket.first if emit and not replay else None
+            proposal = Proposal(ticket, a, publish, replay, end, emit, next_token)
+            outcome.append(proposal)
+            return proposal
 
         try:
+            require(
+                session.pending is self
+                and session.ticket is ticket
+                and session.current(view.seq) is self.base,
+                "stale proposal",
+            )
+            require(any(r.work.ticket is ticket for r in session.scheduler.waiting), "lost reservation")
             self.running = True
-            scheduler.tick(limit=limit, decide=decide)
+            session.scheduler.tick(limit=limit, decide=decide, _ticket=ticket)
+            if not outcome:
+                if cancel:
+                    session.scheduler.cancel(view)
+                    return "cancelled"
+                return "deferred"
+            (decision,) = outcome
+            self.accepted = decision.accepted
+            if decision.replay:
+                self.phase = "replay"
+                self._queue(Ticket(view, ticket.tokens[: decision.replay], ticket.first, False, True))
+            else:
+                self.next_input = decision.next_input
+                self.phase = "complete" if decision.emit else "cancelled" if cancel else "rejected"
+                self._release()
+            return self.phase
         except Exception:
             self.phase = "failed"
-            self.session.pending = None
+            self._release()
             raise
         finally:
             self.running = False
-        if not outcome:
-            return "deferred"
-        replay, emit = outcome[0]
-        if not emit:
-            self.phase = "cancelled" if cancel else "rejected"
-        elif replay:
-            scheduler.submit(view, self.draft[:replay], kind="replay")
-            self.phase = "replay"
-        else:
-            # For a partial acceptance use the verified replay's prediction, not a rejected tail.
-            self.next_input = self.session.current(view.seq).prediction
-            self.phase = "complete"
-        if self.phase != "replay":
-            self.session.pending = None
-        return self.phase

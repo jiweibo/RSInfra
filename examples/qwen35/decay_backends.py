@@ -11,7 +11,7 @@ from time import perf_counter_ns
 
 import native
 import torch
-from decay_ir import BACKENDS, CONTRACT, SHAPE, SITE, variants
+from decay_ir import BACKENDS, CONTRACT, DECODE_ROWS, SHAPE, SITE, variants
 from decay_kernels import build
 from demo import choose
 from executor import lower
@@ -23,7 +23,7 @@ class Domain:
     contract: str = CONTRACT
     site: str = SITE
     target: str = "cuda"
-    rows: int = 1
+    rows: int = next(iter(DECODE_ROWS))
     shape: tuple = SHAPE
     dtype: str = "float32"
     contiguous: bool = True
@@ -383,10 +383,14 @@ class Candidates:
                 "torch.finish": partial(native.decode_finish, result.c),
             }
         )
-        result.bound[1] = self.programs[name]
+        from decay_ir import decode_key
+
         with ir.Context():
-            result.dispatch[1] = (
-                lower(ir.Module.parse(result.bound[1]), "extend", result.adapters),
+            module = ir.Module.parse(self.programs[name])
+            rows = decode_key(module)
+            result.bound[rows] = self.programs[name]
+            result.dispatch[rows] = (
+                lower(module, "extend", result.adapters),
                 self.plan[1],
             )
         return result

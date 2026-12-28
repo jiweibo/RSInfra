@@ -1,6 +1,7 @@
 """Construct Model IR and resolve parameterized MLP regions with the existing registry."""
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from hf_import import PREFIX, specs
@@ -40,25 +41,48 @@ def packed_config(c):
     )
 
 
-def roles(kind):
-    return ("k", "v") if kind == "full_attention" else ("conv", "recurrent")
+@dataclass(frozen=True)
+class Slot:
+    layer: int
+    role: str
+    mode: str
+    tail: tuple
+    dtype: str
+
+    @property
+    def name(self):
+        return f"layer{self.layer}.{self.role}"
+
+    def type(self, packed):
+        if packed:
+            return tensor("?", *self.tail, dtype=self.dtype)
+        if self.mode == "append":
+            return tensor(1, self.tail[0], "?", self.tail[1], dtype=self.dtype)
+        return tensor(1, *self.tail, dtype=self.dtype)
 
 
-def state_types(c, kind, packed=False):
-    batch = "?" if packed else 1
-    if kind == "full_attention":
-        kv = (
-            ("?", c.num_key_value_heads, c.head_dim)
-            if packed
-            else (1, c.num_key_value_heads, "?", c.head_dim)
-        )
-        return (tensor(*kv),) * 2
-    return (
-        tensor(batch, c.conv_width, c.linear_conv_kernel_dim),
-        tensor(
-            batch, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim, dtype="f32"
-        ),
-    )
+def schema(c):
+    """One ordered declaration for logical slots, packed results and storage consumers."""
+    slots = []
+    for i, kind in enumerate(c.layer_types):
+        if kind == "full_attention":
+            slots.extend(
+                Slot(i, role, "append", (c.num_key_value_heads, c.head_dim), "bf16") for role in ("k", "v")
+            )
+        elif kind == "linear_attention":
+            slots.append(Slot(i, "conv", "replace", (c.conv_width, c.linear_conv_kernel_dim), "bf16"))
+            slots.append(
+                Slot(
+                    i,
+                    "recurrent",
+                    "replace",
+                    (c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim),
+                    "f32",
+                )
+            )
+        else:
+            raise ValueError(f"unsupported state group {i}")
+    return tuple(slots)
 
 
 def signatures(c):
@@ -87,7 +111,8 @@ def program(c, *, packed=False):
         trig = ty("?", c.rotary_dim)
         i64, i32 = ty("?", dtype="i64"), ty("?", dtype="i32")
         frame = [i64, i64, i32, i32, i64] if packed else [ty(1, "?", dtype="i64"), i64]
-        states = [ir.Type.parse(t) for kind in c.layer_types for t in state_types(c, kind, packed)]
+        slots = schema(c)
+        states = [ir.Type.parse(slot.type(packed)) for slot in slots]
         params = [ty(*shape) for shape in weights.values()]
         head = ty("?", c.vocab_size) if packed else ty(1, 1, c.vocab_size)
         with ir.InsertionPoint(module.body):
@@ -104,17 +129,13 @@ def program(c, *, packed=False):
                 func.ReturnOp([merged.result])
         tags = [{"rsi.input": ir.StringAttr.get(n)} for n in FRAME] if packed else [{}, {}]
         tags += [{"rsi.weight": ir.StringAttr.get(PREFIX + k)} for k in weights]
-        state_tags = [
-            {"rsi.state": ir.StringAttr.get(f"layer{i}.{role}")}
-            for i, kind in enumerate(c.layer_types)
-            for role in roles(kind)
-        ]
+        state_tags = [{"rsi.state": ir.StringAttr.get(slot.name)} for slot in slots]
         if packed:
             entry.attributes["rsi.contract"] = ir.StringAttr.get(PACKED)
             entry.attributes["rsi.config"] = packed_config(c)
             results = [ir.DictAttr.get({})]
-            for tag in state_tags:
-                mode = "append" if tag["rsi.state"].value.endswith((".k", ".v")) else "replace"
+            for tag, slot in zip(state_tags, slots, strict=True):
+                mode = slot.mode
                 results.append(ir.DictAttr.get({**tag, "rsi.update": ir.StringAttr.get(mode)}))
             entry.res_attrs = ir.ArrayAttr.get(results)
         tags += state_tags

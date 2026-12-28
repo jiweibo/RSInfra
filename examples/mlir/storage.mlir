@@ -1,19 +1,23 @@
 // RFC 0009. Table entries count physical pages. All offsets count BF16 elements.
 module {
+  func.func @page_rows() -> index attributes {rsi.contract = "storage.layout@1", rsi.bank_order = "kv"} {
+    %n = arith.constant 4 : index
+    return %n : index
+  }
   func.func @reserve(%length: index, %rows: index) -> (index, index)
       attributes {rsi.contract = "storage.reserve@1"} {
-    %four = arith.constant 4 : index
-    %tail = arith.remui %length, %four : index
+    %page_rows = func.call @page_rows() : () -> index
+    %tail = arith.remui %length, %page_rows : index
     %changed = arith.addi %tail, %rows : index
-    %pages = arith.ceildivui %changed, %four : index
+    %pages = arith.ceildivui %changed, %page_rows : index
     return %tail, %pages : index, index
   }
   func.func private @offset(%table: memref<?xindex>, %position: index, %width: index) -> index {
-    %four = arith.constant 4 : index
-    %page = arith.divui %position, %four : index
-    %lane = arith.remui %position, %four : index
+    %page_rows = func.call @page_rows() : () -> index
+    %page = arith.divui %position, %page_rows : index
+    %lane = arith.remui %position, %page_rows : index
     %physical = memref.load %table[%page] : memref<?xindex>
-    %base = arith.muli %physical, %four : index
+    %base = arith.muli %physical, %page_rows : index
     %row = arith.addi %base, %lane : index
     %address = arith.muli %row, %width : index
     return %address : index

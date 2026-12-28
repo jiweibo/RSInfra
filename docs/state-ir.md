@@ -1,5 +1,7 @@
 # RFC 0007 · State IR v1 的状态组与发布协议
 
+[RFC 0014](binding-evidence.md) 规定当前槽声明的权威来源。`model_ir.schema` 同时供视图类型投影和宿主执行使用，独立方言验证器仍负责拒绝不合法的组、角色和效果。
+
 **规范草案，有同步原型**　[Issue #5](https://github.com/jiweibo/RSInfra/issues/5) · [Engine IR](engine-ir.md) · [RFC 0006](model-ir.md) · [RFC 0005 的真实反例](model-state-engine-ir.md) · [运行时契约](ir-runtime.md)
 
 [RFC 0009](storage.md) 给出保持本契约的分页存储和连续存储差分。

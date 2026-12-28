@@ -158,7 +158,10 @@ def load(path, device="cuda"):
         expected = check_weights(c, index, tensors)
         verify_snapshot(root)
         # Match Transformers' explicit dtype=bf16, including the 36 source F32 tensors.
-        weights = {
-            name: f.get_tensor(PREFIX + name).to(device=device, dtype=torch.bfloat16) for name in expected
-        }
+        # Versioned tensors let previously bound plans detect ordinary in-place mutations.
+        with torch.inference_mode(False):
+            weights = {
+                name: f.get_tensor(PREFIX + name).to(device=device, dtype=torch.bfloat16)
+                for name in expected
+            }
     return c, weights
