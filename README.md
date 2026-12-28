@@ -38,6 +38,8 @@ uv run --no-project --python 3.12 examples/mlir/demo.py --dump-dir build/evidenc
 
 [RFC 0009 · 存储与 Lowering](docs/storage.md) 将已提交快照映射到物理页，包含跨页验证与读写协议。
 
+[RFC 0010 · 连续调度](docs/scheduling.md) 用同一套输入重放等待、准入、延期和按序列提交。
+
 ## 1. 总体架构
 
 ```mermaid

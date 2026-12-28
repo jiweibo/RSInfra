@@ -1,6 +1,6 @@
 # RFC 0009 · 状态存储与 Lowering
 
-**P0 规范与可执行参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [模型](model-ir.md) · [状态组](state-ir.md) · [一步执行](engine-ir.md)
+**P0 规范与可执行参考**　[Issue #7](https://github.com/jiweibo/RSInfra/issues/7) · [调度和逐轮表](scheduling.md) · [模型](model-ir.md) · [状态组](state-ir.md) · [一步执行](engine-ir.md)
 
 ## 1. 四层接口和共同词汇
 

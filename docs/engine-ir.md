@@ -2,6 +2,8 @@
 
 **可执行原型**　[Issue #5](https://github.com/jiweibo/RSInfra/issues/5) · [模型契约](model-ir.md) · [状态契约](state-ir.md) · [早期协议](model-state-engine-ir.md) · [未来服务语义](model-engine-ir.md)
 
+[RFC 0010](scheduling.md) 将一步执行接入连续调度。
+
 ## 1. 一步执行的边界
 
 本次验证一个具体问题。把新请求的多行 prefill 和已有历史的单行 decode 放进一次 `@extend` 时，是否仍能逐序列得到独立执行的所有状态和预测？仅比较最后一个 token 容易漏掉状态错误，只检查 `@select` 则不能证明模型主体共用了一次计算。
