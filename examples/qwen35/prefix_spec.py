@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 
 from acceptance import Proposal, Ticket
+from engine_ir import Work
 from packed_model import require
 from rules import Rules
 from schedule import Scheduler
@@ -71,6 +72,11 @@ class Session:
         return view
 
     def step(self, work, readouts, *, decide=None):
+        # Callbacks may recycle caller-owned containers. Pin only the small host inputs,
+        # preserving the exact view and ticket objects used to authorize this call.
+        work = tuple(Work(x.view, tuple(x.tokens), x.ticket) for x in work)
+        readouts = tuple(readouts)
+        require(work, "empty work")
         for item in work:
             if item.ticket is not None:
                 require(
