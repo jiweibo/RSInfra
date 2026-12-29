@@ -62,7 +62,7 @@ class Session:
 
     def current(self, seq):
         h = self.ledger[seq]
-        require(self.store.view(seq) is h.view, "stale history")
+        require(h.view.seq == seq and self.store.is_current(h.view), "stale history")
         return h
 
     def open(self, seq, *, adapter=None):

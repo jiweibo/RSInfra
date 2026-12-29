@@ -85,13 +85,15 @@ class Store:
     def view(self, seq):
         return self._current[seq][0]
 
+    def is_current(self, view):
+        # A closed or reopened sequence no longer owns this queue entry.
+        current = self._current.get(view.seq) if isinstance(view, View) else None
+        return current is not None and current[0] is view
+
     def _check_view(self, view):
         self.model.check_identity()
         require(not self._poisoned, "device completion failed")
-        require(
-            isinstance(view, View) and view.seq in self._current and self.view(view.seq) is view,
-            "stale or foreign snapshot",
-        )
+        require(self.is_current(view), "stale or foreign snapshot")
 
     def _values(self, view):
         self._check_view(view)
