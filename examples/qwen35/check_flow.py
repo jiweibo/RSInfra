@@ -10,6 +10,7 @@ from pathlib import Path
 
 from hf_import import REVISION
 
+VOCAB = 248320  # Pinned tied head, also checked against the model program below.
 ROOT = Path(__file__).resolve().parents[1] / "mlir"
 
 
@@ -86,8 +87,54 @@ def expected_sites(t, r):
         *sites,
         ["final_norm", [t, 1024], [t, 1024]],
         ["readout", [t, 1024], [r, 1024]],
-        ["tied_head", [r, 1024], [r, 248320]],
+        ["tied_head", [r, 1024], [r, VOCAB]],
     ]
+
+
+def valid_ids(values):
+    return type(values) is list and all(type(x) is int and 0 <= x < VOCAB for x in values)
+
+
+def verify_predictions(data, steps):
+    """Join observed predictions to their consumers by committed view, never by token value."""
+    draft, accepted, correction = data.get("draft"), data.get("accepted"), data.get("correction")
+    require(
+        valid_ids(draft) and type(accepted) is int and 0 < accepted < len(draft)
+        and valid_ids([correction]),
+        "invalid speculative summary",
+    )
+    last = {}
+    trial = replay = None
+    consumed = False
+    for kind, view, tokens, published, prediction in steps:
+        seq = view["seq"]
+        # A new prefix branch can start with a caller-supplied continuation. Ordinary
+        # prefill chunks do not have to consume a previous greedy prediction either.
+        if kind == "decode" and seq in last:
+            prior, token = last[seq]
+            require(view == prior and tokens == [token], "decode did not consume the last prediction")
+        if kind == "trial":
+            require(
+                trial is None and published is None and tokens == draft and last.get(seq) == (view, draft[0]),
+                "wrong trial origin or first prediction",
+            )
+            trial = view
+        elif kind == "replay":
+            require(
+                view == trial and replay is None and tokens == draft[:accepted]
+                and published is not None and prediction == correction,
+                "wrong accepted replay or correction prediction",
+            )
+            replay = published
+        elif view == replay:
+            require(
+                kind == "decode" and tokens == [correction] and published is not None,
+                "missing correction consumption",
+            )
+            consumed = True
+        if published is not None:
+            last[seq] = published, prediction
+    require(consumed, "missing trial, replay or correction consumer")
 
 
 def audit(path, opt=None):
@@ -123,13 +170,7 @@ def audit(path, opt=None):
         rounds[10]["frame"]["positions"] == [7, 8, 9, 32] and rounds[10]["frame"]["readouts"] == [2, 3],
         "wrong mixed step",
     )
-    require(
-        rounds[14]["frame"]["tokens"] == data["draft"]
-        and data["accepted"] == 2
-        and rounds[15]["frame"]["tokens"] == data["draft"][:2]
-        and rounds[16]["frame"]["tokens"] == [data["correction"]],
-        "speculative input",
-    )
+    require([turn["round"] for turn in rounds] == list(range(1, len(rounds) + 1)), "wrong round order")
     require(
         data["events"][20:30]
         == [
@@ -152,6 +193,7 @@ def audit(path, opt=None):
     )
     current = {"A": (0, 0), "B": (0, 0), "C": (10, 0)}
     checked = iter(data["checks"])
+    predictions = []
     events = ["reserve", "gather", "dispatch", "scatter", "complete", "resolve"]
     for turn, record, trace in zip(
         (x for x in rounds if x["event"] == "step"), data["execution"], data["traces"], strict=True
@@ -187,7 +229,10 @@ def audit(path, opt=None):
         )
         frame = turn["frame"]
         require(
-            frame == record["frame"] and turn["published"] == record["published"], "frame or result changed"
+            valid_ids(frame.get("tokens")) and valid_ids(record["frame"].get("tokens"))
+            and type(frame.get("readouts")) is list
+            and frame == record["frame"] and turn["published"] == record["published"],
+            "frame or result changed",
         )
         require(
             len(frame["tokens"]) == turn["charged"] <= turn["limit"] <= 4
@@ -210,38 +255,77 @@ def audit(path, opt=None):
             record["updates"] == ([[b, 6144, 4], [b, 16, 128, 128]] * 3 + [[t, 2, 256]] * 2) * 6,
             "missing model evidence",
         )
-        for view, (l, r) in zip(record["views"], pairwise(frame["segments"]), strict=True):
-            seq = view["seq"]
+        # This workload requests every trial row and the final row of each completed
+        # ordinary chunk. Reconstruct the readouts independently of the recorded frame.
+        expected = []
+        for grant, (l, r) in zip(turn["grants"], pairwise(frame["segments"]), strict=True):
+            _, kind, left, count, *_ = grant
+            require(
+                kind in ("prefill", "decode", "trial", "replay")
+                and type(count) is int and type(left) is int and 0 < count == r - l <= left
+                and (kind == "prefill" or count == left),
+                "wrong granted rows",
+            )
+            if kind == "trial":
+                expected.extend(range(l, r))
+            elif count == left:
+                expected.append(r - 1)
+        for actual in (frame, record["frame"]):
+            require(
+                actual.get("readouts") == expected and all(type(i) is int for i in actual["readouts"]),
+                "wrong readout order",
+            )
+        require(set(record["published"]) == set(turn["queue"]), "wrong publication owners")
+        for view, grant, (l, r) in zip(
+            record["views"], turn["grants"], pairwise(frame["segments"]), strict=True
+        ):
+            seq, kind = grant[:2]
+            require(view["seq"] == seq and seq in current, "wrong grant owner")
             require(type(view["epoch"]) is int and view["epoch"] == 1, "wrong view epoch")
             c, v = current[seq]
             require(
-                (view["length"], view["version"]) == (c, v)
+                type(view["version"]) is int and type(view["length"]) is int
+                and (view["length"], view["version"]) == (c, v)
                 and frame["positions"][l:r] == list(range(c, c + r - l)),
                 "stale or mixed state",
             )
             new = record["published"][seq]
             if new is None:
                 require((turn["round"], seq) in ((11, "B"), (15, "C")), "unexpected discard")
+                predictions.append((kind, view, frame["tokens"][l:r], None, None))
                 continue
             current[seq] = (c + r - l, v + 1)
             require(
-                (new["length"], new["version"]) == current[seq]
+                all(
+                    type(p.get(k)) is int
+                    for p in (new, turn["published"][seq]) for k in ("epoch", "version", "length")
+                )
+                and (new["length"], new["version"]) == current[seq]
                 and new["seq"] == seq
                 and new["epoch"] == view["epoch"],
                 "incorrect commit",
             )
-            result = next(checked)
-            rows = [i - l for i in frame["readouts"] if l <= i < r]
+            result = next(checked, None)
+            require(
+                type(result) is dict
+                and set(result) == {"seq", "length", "rows", "tokens", "slots", "single_last", "selected"},
+                "missing or unexpected prediction fields",
+            )
+            rows = [i - l for i in expected if l <= i < r]
             zero = {"max_abs": 0, "different": 0}
             require(
-                (result["seq"], result["length"], result["slots"]) == (seq, c + r - l, 48)
-                and result["rows"] == rows
-                and len(result["tokens"]) == len(rows)
+                result["seq"] == seq and type(result["length"]) is int
+                and result["length"] == new["length"] and result["slots"] == 48
+                and result["rows"] == rows and all(type(i) is int for i in result["rows"])
+                and valid_ids(result["tokens"]) and len(result["tokens"]) == len(rows)
                 and result["single_last"] == zero
                 and result["selected"] == (zero if rows else None),
-                "wrong numeric result",
+                "wrong numeric result or prediction identity",
             )
+            prediction = result["tokens"][-1] if rows else None
+            predictions.append((kind, view, frame["tokens"][l:r], new, prediction))
     require(next(checked, None) is None, "extra result")
+    verify_predictions(data, predictions)
     return {
         k: v
         for k, v in data.items()
