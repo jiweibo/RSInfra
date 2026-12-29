@@ -2,6 +2,8 @@
 
 **第一次读 IR**　同一批请求算了四行、读出两行，为什么只提交三行？从 [5 分钟导读](docs/ir-guide.md)开始，再用 [15 分钟在 CPU 上跟跑](docs/ir-walkthrough.md)，无需下载模型。沿[源码导航](docs/ir-walkthrough.md#源码导航)追到提交点后，读 [#19 的体系复审](docs/ir-system-review.md)，了解哪些条件会让状态、历史和输出不一致。
 
+[RFC 0024 · 一步执行的一致性](docs/step-consistency.md) 逐项复核并修订上面评审的 A–E，覆盖延期请求关闭、可变输入、跨调用存储效果、前缀校验和离线预测记录。导读和复审保留原版本供对照。
+
 [RFC 0023 · 分布式执行](docs/distributed-execution.md) 用[一套 MLIR 计划](examples/mlir/distributed.mlir)表达 TP、PP、EP、CP 的切分、通信和完成条件。[CPU 双进程对照](examples/models/verify_distributed.py)覆盖真实 Pythia 层和完整两段模型，以及合成专家路由和因果注意力。PP 在两段都完成后一次发布 12 个 KV 槽。尚未验证多设备执行。
 
 [RFC 0022 · 特性组合验收](docs/feature-matrix.md) 跟踪同一个 red 请求从三种有效权重的混合批，经前缀分支、分页和部分接受，到另一进程恢复并续跑。[组合规则](examples/mlir/composition.mlir) 与[双进程程序](examples/qwen35/verify_matrix.py)分别检查可见状态、许可和设备条件。单张 H20 上目标进程在领取首项后本地捕获，两个 Decode 步骤各提交七段图，重建进程后可重放。
