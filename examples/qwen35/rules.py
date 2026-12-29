@@ -93,86 +93,114 @@ def subview(buffer, offset, size):
 
 def copy_row(src, dst):
     require(src.shape == dst.shape and src.dtype == dst.dtype and src.device == dst.device, "row ABI")
-    require(src.untyped_storage().data_ptr() != dst.untyped_storage().data_ptr(), "copy alias")
+    first, second = src.untyped_storage(), dst.untyped_storage()
+    require(
+        first.data_ptr() + first.nbytes() <= second.data_ptr()
+        or second.data_ptr() + second.nbytes() <= first.data_ptr(),
+        "copy alias",
+    )
     dst.copy_(src)
 
 
-def bind(module, name, stack=(), *, page_rows=None):
-    """Compile verified SSA operand numbers once, inlining direct calls via closures."""
-    require(name not in stack, "recursive rule")
-    fn = ir.SymbolTable(module.operation)[name]
-    require(len(fn.body.blocks) == 1, "expected one rule block")
-    slots = {v: i for i, v in enumerate(fn.arguments)}
-    types = tuple(str(v.type) for v in fn.arguments)
-    for t in (*types, *map(str, fn.type.results)):
-        if t not in ("memref<?xindex>", "memref<?xbf16>"):
-            scalar(t)
-    steps = []
-    for op in fn.entry_block.operations:
-        code = op.operation.name
-        args = tuple(slots[v] for v in op.operands)
-        if code == "func.return":
-            outputs = args
-            break
-        if "overflowFlags" in op.attributes:
-            require(
-                str(op.attributes["overflowFlags"]) == "#arith.overflow<none>", "unsupported overflow flags"
-            )
-        if "isExact" in op.attributes:
-            raise ValueError("unsupported exact division")
-        ty = None if not op.results or code == "memref.subview" else scalar(str(op.results[0].type))
-        if code == "func.call":
-            target = op.attributes["callee"].value
-            impl = bind(module, target, (*stack, name), page_rows=page_rows)
-        elif code == "arith.constant":
-            value = bits(op.attributes["value"].value, ty)
+def primitive(op, code, ty):
+    if "overflowFlags" in op.attributes:
+        require(
+            str(op.attributes["overflowFlags"]) == "#arith.overflow<none>", "unsupported overflow flags"
+        )
+    if "isExact" in op.attributes:
+        raise ValueError("unsupported exact division")
+    if code == "arith.constant":
+        value = bits(op.attributes["value"].value, ty)
+        return lambda: value
+    if code == "arith.select":
+        return select
+    if code == "arith.cmpi":
+        return comparison(op.attributes["predicate"].value, scalar(str(op.operands[0].type)))
+    return binary(code, ty)
 
-            def impl(value=value):
-                return value
-        elif code == "arith.select":
-            impl = select
-        elif code == "arith.cmpi":
-            impl = comparison(op.attributes["predicate"].value, scalar(str(op.operands[0].type)))
-        elif code == "memref.load":
-            impl = operator.getitem
-        elif code == "memref.subview":
-            require(list(op.attributes["static_strides"]) == [1] and len(args) == 3, "unsupported strides")
-            impl = subview
-        elif code == "memref.copy":
-            impl = copy_row
-        else:
-            impl = binary(code, ty)
-        require(len(op.results) <= 1, "expected single-result primitive")
-        for v in op.results:
-            slots[v] = len(slots)
-        steps.append((impl, args, len(op.results), ty))
+
+def bind(module, name, *, page_rows=None):
+    """Inline reachable straight-line calls into one register file and one effect scope."""
+    symbols = ir.SymbolTable(module.operation)
+    entry = symbols[name]
+    contract = entry.attributes["rsi.contract"].value
+    # The transfer ABI assigns slots 3 and 4 to the bank and caller's row.
+    direction = {"storage.gather@1": (3, 4), "storage.scatter@1": (4, 3)}.get(contract)
+    types = tuple(str(v.type) for v in entry.arguments)
+    for ty in (*types, *map(str, entry.type.results)):
+        if not direction or ty not in ("memref<?xindex>", "memref<?xbf16>"):
+            scalar(ty)
+    origins = list(range(len(types)))
+    steps, copies = [], []
+
+    def inline(symbol, actual, stack):
+        require(symbol not in stack, "recursive rule")
+        fn = symbols[symbol]
+        require(len(fn.body.blocks) == 1, "expected one rule block")
+        slots = dict(zip(fn.arguments, actual, strict=True))
+        for op in fn.entry_block.operations:
+            code = op.operation.name
+            args = tuple(slots[v] for v in op.operands)
+            if code == "func.return":
+                return args
+            if code == "func.call":
+                results = inline(op.attributes["callee"].value, args, (*stack, symbol))
+                slots.update(zip(op.results, results, strict=True))
+                continue
+            if code == "memref.copy":
+                require(
+                    not copies and tuple(origins[i] for i in args) == direction,
+                    "illegal storage effect: wrong direction, alias or extra copy",
+                )
+                copies.append(args)
+                continue
+            require(len(op.results) == 1, f"unsupported rule {code}")
+            origin = None
+            if code == "memref.subview":
+                origin = origins[args[0]]
+                require(direction and origin in direction, "illegal storage effect: unknown subview")
+                require(list(op.attributes["static_strides"]) == [1] and len(args) == 3, "unsupported strides")
+                action, ty = subview, None
+            else:
+                ty = scalar(str(op.result.type))
+                if code == "memref.load":
+                    require(direction and origins[args[0]] == 0, "illegal storage effect: non-table load")
+                    action = operator.getitem
+                else:
+                    action = primitive(op, code, ty)
+            slots[op.result] = len(origins)
+            origins.append(origin)
+            steps.append((action, args, ty))
+        raise ValueError("missing rule return")
+
+    outputs = inline(name, tuple(origins), ())
+    require(not direction or len(copies) == 1, "missing storage effect: expected one row copy")
 
     def run(*values):
         for t, v in zip(types, values, strict=True):
             if t in WIDTH or t == "index":
                 checked(v, t)
         registers = list(values)
-        copies = 0
-        for action, indices, count, ty in steps:
-            operands = [registers[i] for i in indices]
-            if action is copy_row:
-                require(name in ("scatter", "gather") and not copies, "wrong copy effect")
-                table, pos, width, pool, row = values
-                target, source = operands if name == "gather" else reversed(operands)
-                require(
-                    source is row
-                    and target.untyped_storage().data_ptr() == pool.untyped_storage().data_ptr()
-                    and target.storage_offset()
-                    == pool.storage_offset()
-                    + (table[pos // page_rows] * page_rows + pos % page_rows) * width,
-                    "illegal page address or effect",
-                )
-                copies += 1
-            result = action(*operands)
-            if count:
-                registers.append(result if ty is None else checked(result, ty))
-        if name in ("scatter", "gather"):
-            require(copies == 1, "missing storage transfer")
+        for action, indices, ty in steps:
+            result = action(*[registers[i] for i in indices])
+            registers.append(result if ty is None else checked(result, ty))
+        if direction:
+            # Only table reads and pure calculations can accompany the copy. Defer the
+            # sole effect until every address and arithmetic check has succeeded.
+            table, pos, width, pool, row = values
+            src, dst = (registers[i] for i in copies[0])
+            bank, line = (src, dst) if direction == (3, 4) else (dst, src)
+            require(
+                width > 0 and row.ndim == pool.ndim == 1
+                and pool.is_contiguous() and row.is_contiguous()
+                and line.data_ptr() == row.data_ptr()
+                and line.numel() == row.numel() == width
+                and bank.untyped_storage().data_ptr() == pool.untyped_storage().data_ptr()
+                and bank.storage_offset()
+                == pool.storage_offset() + (table[pos // page_rows] * page_rows + pos % page_rows) * width,
+                "illegal page address or effect",
+            )
+            copy_row(src, dst)
         result = tuple(registers[i] for i in outputs)
         return result[0] if len(result) == 1 else result
 

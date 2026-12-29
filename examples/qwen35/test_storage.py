@@ -12,9 +12,50 @@ from unittest.mock import patch
 import torch
 from engine_ir import Engine, Work
 from packed_model import PackedModel
-from paged import PagedStore
-from rules import LIMIT, MLIR
+from paged import STORAGE as CONTRACTS, PagedStore
+from rules import LIMIT, MLIR, Rules
+from test_core import verify
 from test_packed_model import tiny
+
+
+STORAGE = (MLIR / "storage.mlir").read_text()
+COPY = next(line for line in STORAGE.splitlines() if "memref.copy %src, %row" in line)
+TYPES = "(memref<?xindex>, index, index, memref<?xbf16>, memref<?xbf16>) -> ()"
+SLICE = "memref<?xbf16, strided<[1], offset: ?>>"
+WRITE = f"    func.call @scatter(%table, %position, %width, %pool, %row) : {TYPES}"
+EXTRA = STORAGE.replace(
+    COPY, COPY + "\n    %zero = arith.constant 0 : index\n" + WRITE.replace("%position", "%zero")
+)
+
+
+def delegated():
+    # Two reordered calls. Only the actual operands identify the destination.
+    helpers = f"""
+  func.func private @alias(%buffer: memref<?xbf16>) -> memref<?xbf16> {{
+    return %buffer : memref<?xbf16>
+  }}
+  func.func private @move(%out: memref<?xbf16>, %input: {SLICE}) {{
+    %alias = func.call @alias(%out) : (memref<?xbf16>) -> memref<?xbf16>
+    memref.copy %input, %alias : {SLICE} to memref<?xbf16>
+    return
+  }}
+  func.func private @read(%bank: memref<?xbf16>, %out: memref<?xbf16>, %i: index, %n: index) {{
+    %slice = memref.subview %bank[%i] [%n] [1] : memref<?xbf16> to {SLICE}
+    func.call @move(%out, %slice) : (memref<?xbf16>, {SLICE}) -> ()
+    return
+  }}
+"""
+    call = (
+        "    func.call @read(%pool, %row, %address, %width) : "
+        "(memref<?xbf16>, memref<?xbf16>, index, index) -> ()"
+    )
+    return STORAGE.replace(COPY, call).replace("module {", "module {" + helpers)
+
+
+def variants(text):
+    yield text
+    if opt := os.getenv("MLIR_OPT"):
+        yield subprocess.check_output([opt, "--inline", "--canonicalize"], text=True, input=text)
 
 
 def equal_slots(a, b):
@@ -104,6 +145,95 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale reader"):
             db.unpin(pin)
         self.assertEqual(db.open("A").epoch, 2)
+
+    def test_transitive_storage_effects(self):
+        legal = delegated()
+        for source in (
+            EXTRA,
+            STORAGE.replace(COPY, WRITE),
+            STORAGE.replace(COPY, COPY + "\n" + COPY),
+            STORAGE.replace(COPY, ""),
+            legal.replace("@read(%pool, %row,", "@read(%row, %pool,"),
+            legal.replace("@read(%pool, %row,", "@read(%pool, %pool,"),
+            legal.replace("@read(%pool, %row,", "@read(%row, %row,"),
+            legal.replace(
+                f"%input, %alias : {SLICE} to memref<?xbf16>",
+                f"%alias, %input : memref<?xbf16> to {SLICE}",
+            ),
+            STORAGE.replace("memref.copy %row, %dst", "memref.copy %pool, %dst"),
+        ):
+            for text in variants(source):
+                with self.subTest(source=source[-360:]):
+                    with self.assertRaisesRegex(ValueError, "storage effect"):
+                        PagedStore(self.model, 8, text=text)
+                if os.getenv("RSI_OPT"):
+                    with self.subTest(verifier=source[-360:]):
+                        verify(text, "storage effect")
+
+    def test_shared_page_with_delegated_copy(self):
+        for source in (STORAGE, delegated()):
+            for text in variants(source):
+                if os.getenv("RSI_OPT"):
+                    verify(text)
+                db = PagedStore(self.model, 8, text=text)
+                engine, ref = Engine(self.model, store=db), Engine(self.model)
+                for runner in (engine, ref):
+                    runner.step([Work(runner.store.open("A"), (2, 5, 7))], [2])
+                a = db.view("A")
+                pin = db.pin(a)
+                b = db.open("B", pin=pin)
+                page = db.describe(a)[0][0]
+                old = db.pool[:, page, :3].clone()
+                self.assertEqual((len(old), db.refs[page], db.free), (12, 3, 7))
+                # A failed candidate must never replace the live read path.
+                with self.assertRaisesRegex(ValueError, "storage effect"):
+                    db.rules = Rules("storage.mlir", CONTRACTS, text=EXTRA)
+                self.assertFalse(engine.step([Work(b, (4,))], [0], decide=lambda *_: None))
+                self.assertIs(db.view("A"), a)
+                self.assertIs(db.view("B"), b)
+                self.assertEqual((a.version, a.length, db.refs[page], db.free), (1, 3, 3, 7))
+                self.assertTrue(torch.equal(db.pool[:, page, :3], old))
+                expected = ref.store.snapshot(ref.store.view("A"))
+                equal_slots(db.snapshot(a), expected)
+                equal_slots(db.snapshot(b), expected)
+                y = engine.step([Work(a, (7,))], [0])["A"]
+                z = ref.step([Work(ref.store.view("A"), (7,))], [0])["A"]
+                self.assertTrue(torch.equal(y, z))
+                equal_slots(db.snapshot(db.view("A")), ref.store.snapshot(ref.store.view("A")))
+                db.close(b)
+                db.close(db.view("A"))
+                db.unpin(pin)
+                self.assertEqual(db.free, 8)
+
+    def test_wrong_dynamic_address_and_alias_before_copy(self):
+        source = delegated().replace("@read(%pool, %row, %address,", "@read(%pool, %row, %position,")
+        db = PagedStore(self.model, 2, text=source)
+        pool = torch.arange(16, dtype=torch.bfloat16)
+        row = torch.full((2,), -1, dtype=pool.dtype)
+        with self.assertRaisesRegex(ValueError, "illegal page address"):
+            db.rules.gather((1,), 1, 2, pool, row)
+        self.assertEqual(row.tolist(), [-1, -1])
+        with self.assertRaisesRegex(ValueError, "alias"):
+            db.rules.scatter((1,), 1, 2, pool, pool[:2])
+        self.assertEqual(pool.tolist(), list(range(16)))
+
+        # Distinct PyTorch storages can still cover overlapping external bytes.
+        backing = bytearray(32)
+        pool = torch.frombuffer(backing, dtype=torch.bfloat16)
+        overlap = torch.frombuffer(backing, dtype=torch.bfloat16, count=2, offset=4)
+        with self.assertRaisesRegex(ValueError, "alias"):
+            db.rules.scatter((1,), 0, 2, pool, overlap)
+
+    def test_no_copy_before_late_arithmetic_failure(self):
+        bad = STORAGE.replace(COPY, COPY + """
+    %zero = arith.constant 0 : index
+    %bad = arith.divui %position, %zero : index""")
+        db = PagedStore(self.model, 2, text=bad)
+        row = torch.zeros(2, dtype=torch.bfloat16)
+        pool = torch.ones(16, dtype=row.dtype)
+        with self.assertRaisesRegex(ValueError, "division by zero"):
+            db.rules.gather((1,), 0, 2, pool, row)
+        self.assertEqual(row.tolist(), [0, 0])
 
     def test_guard_and_illegal_address(self):
         with self.assertRaisesRegex(ValueError, "pool capacity"):

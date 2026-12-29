@@ -12,6 +12,8 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "mlir/Transforms/Passes.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -601,10 +603,88 @@ static LogicalResult verifyDistributed(func::FuncOp fn) {
   return success();
 }
 
+// A helper can be called with different buffers at different sites. Propagate the
+// roots of its actual operands, including through subviews and returned aliases.
+// Dynamic offsets, distinct allocations and the live lease are checked at dispatch.
+static LogicalResult verifyStorage(func::FuncOp entry, bool gather) {
+  auto vector = [](Type type, bool table) {
+    auto t = dyn_cast<MemRefType>(type);
+    return t && t.getRank() == 1 && t.isDynamicDim(0) && t.getLayout().isIdentity() &&
+           !t.getMemorySpace() &&
+           (table ? t.getElementType().isIndex() : t.getElementType().isBF16());
+  };
+  auto inputs = entry.getFunctionType().getInputs();
+  if (inputs.size() != 5 || entry.getNumResults() || !vector(inputs[0], true) ||
+      !inputs[1].isIndex() || !inputs[2].isIndex() || !vector(inputs[3], false) ||
+      !vector(inputs[4], false) || !entry.getBody().hasOneBlock())
+    return entry.emitError("invalid storage effect ABI");
+
+  Value source = entry.getArgument(gather ? 3 : 4);
+  Value destination = entry.getArgument(gather ? 4 : 3);
+  llvm::SmallPtrSet<Operation *, 8> active;
+  unsigned copies = 0;
+  auto visit = [&](auto &self, func::FuncOp fn, ValueRange actual,
+                   SmallVectorImpl<Value> &results) -> LogicalResult {
+    if (!fn.getBody().hasOneBlock() || !active.insert(fn).second)
+      return fn.emitError("unresolved or recursive storage effect");
+    DenseMap<Value, Value> roots;
+    for (auto [arg, root] : llvm::zip_equal(fn.getArguments(), actual))
+      roots[arg] = root;
+    for (Operation &op : fn.front()) {
+      if (auto ret = dyn_cast<func::ReturnOp>(op)) {
+        for (Value value : ret.getOperands())
+          results.push_back(roots.lookup(value));
+        active.erase(fn);
+        return success();
+      }
+      if (auto call = dyn_cast<func::CallOp>(op)) {
+        auto target = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+            call, call.getCalleeAttr());
+        SmallVector<Value> args, returned;
+        for (Value value : call.getOperands())
+          args.push_back(roots.lookup(value));
+        if (!target || failed(self(self, target, args, returned)))
+          return failure();
+        for (auto [value, root] : llvm::zip_equal(call.getResults(), returned))
+          roots[value] = root;
+      } else if (auto view = dyn_cast<memref::SubViewOp>(op)) {
+        Value base = roots.lookup(view.getSource());
+        if ((base != source && base != destination) ||
+            view.getStaticStrides() != ArrayRef<int64_t>{1} ||
+            view.getOffsets().size() != 1 || view.getSizes().size() != 1)
+          return view.emitOpError("unsupported storage effect subview");
+        roots[view.getResult()] = base;
+      } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
+        if (roots.lookup(load.getMemRef()) != entry.getArgument(0))
+          return load.emitOpError("storage effect permits only table loads");
+      } else if (auto copy = dyn_cast<memref::CopyOp>(op)) {
+        if (++copies != 1 || roots.lookup(copy.getSource()) != source ||
+            roots.lookup(copy.getTarget()) != destination)
+          return copy.emitOpError("illegal storage effect: wrong direction, alias or extra copy");
+      } else if (!isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
+                      arith::DivUIOp, arith::RemUIOp, arith::CeilDivUIOp,
+                      arith::MinUIOp, arith::MaxUIOp, arith::AndIOp, arith::OrIOp,
+                      arith::XOrIOp, arith::CmpIOp, arith::SelectOp>(op)) {
+        return op.emitError("unsupported storage effect");
+      }
+    }
+    return fn.emitError("missing storage effect return");
+  };
+  SmallVector<Value> results;
+  if (failed(visit(visit, entry, entry.getArguments(), results)))
+    return failure();
+  if (copies != 1)
+    return entry.emitError("missing storage effect: expected one row copy");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
+  if ((contract == "storage.gather@1" || contract == "storage.scatter@1") &&
+      failed(verifyStorage(fn, contract == "storage.gather@1")))
+    return failure();
   if ((contract == "neox.packed_extend@1" || contract == "qwen35.packed_extend@1" ||
        contract == "qwen35.packed_extend@2") &&
       failed(verifyResources(fn)))
