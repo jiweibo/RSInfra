@@ -11,7 +11,7 @@
 - 它把已提交的逻辑状态和待领取的首个 token 传给另一个进程。源端与目标端的页宽、bank 顺序、地址和写者都不同。
 - 目标端可能没有可用的设备图，或图关联的行号表地址、代次已经变化。
 
-本轮对真实 `Qwen/Qwen3.5-0.8B` 在 CPU 上跑通这条路径。Prefill 和 Decode 是同机 `spawn` 创建的两个独立执行进程，只经双向管道传递字节。适配器选择、完整前缀复用、真实分页读写、贪心试算、部分接受后的重放、布局转换、授权与续跑处理的是同一份连续历史。CPU 上正式 Decode 走 eager，另在已恢复的页池执行一次静态张量对照。**本轮 CUDA Graph 的联合设备提交待验证。**
+本轮对真实 `Qwen/Qwen3.5-0.8B` 分别在 CPU 和单张 H20 上跑通这条路径。Prefill 和 Decode 是同机 `spawn` 创建的两个独立执行进程，只经双向管道传递字节。适配器选择、完整前缀复用、真实分页读写、贪心试算、部分接受后的重放、布局转换、授权与续跑处理的是同一份连续历史。CPU 上正式 Decode 走 eager，另在已恢复的页池执行一次静态张量对照。H20 上由目标进程在领取首项后本地捕获，两次正式续跑均命中 CUDA Graph。
 
 ## 2. 决策边界
 
@@ -47,11 +47,11 @@ Python 参考用布尔表达式对照 MLIR 的 2,048 个输入组合。去掉语
 
 模型版本为 `2fc06364715b967f1860aea9cf38778875588b17`，入口为 `qwen35.packed_extend@2`。提示 `P=[248045,846,198]`，打包输入为 `P + P + P`。位置为三份 `[0,1,2]`，段边界 `[0,3,6,9]`，历史边界 `[0,0,0,0]`，读出 `[2,5,8]`。每个进程独立加载相同基础权重。源端只执行一次打包调用，三段选择表为 `[1,2,0]`，24 层共 101 个调用站点。
 
-| 逻辑名 | `layers.0.mlp.up_proj.weight` 的选择 | 末行 greedy | CPU 状态内容摘要前缀 |
-|---|---|---:|---|
-| red v1 | seed 17，rank 2，scale 1 | 220 | `d7a77111b5a7` |
-| blue v1 | seed 29，rank 4，scale 0.5 | 1 | `1eef374d8764` |
-| base | 无增量 | 3710 | `8e19eb1f31f3` |
+| 逻辑名 | `layers.0.mlp.up_proj.weight` 的选择 | 末行 greedy | CPU 状态摘要前缀 | H20 状态摘要前缀 |
+|---|---|---:|---|---|
+| red v1 | seed 17，rank 2，scale 1 | 220 | `d7a77111b5a7` | `cb15d31c7ffd` |
+| blue v1 | seed 29，rank 4，scale 0.5 | 1 | `1eef374d8764` | `ff53ef30c4d3` |
+| base | 无增量 | 3710 | `8e19eb1f31f3` | `532effb96876` |
 
 A、B 因子由 [fixture](../examples/qwen35/lora.py) 以给定种子生成，每项为 `±1/8`。它们是测试权重，未经训练。实际路径计算 FP32 矩阵乘并合并后转 BF16。独立 HF 用逐项外积之和物化适配器。另安装同名 red v2，使用相同因子。先验证 v1 和 v2 的有效张量完全相同，再验证不同代次无法互用旧 pin。摘要只用来追踪同次观察，逐元素比较在生成摘要前完成。
 
@@ -89,7 +89,7 @@ sequenceDiagram
 
 [交接程序](../examples/mlir/transfer.mlir) 驱动 `freeze → prepare → grant → install → retire`。`Wire` 只负责在两端传送字节和注入一次旧写者尝试。协议的随机许可、进程实例标识和指针不进入可重放文件。测试另用反向字节通道将完整逻辑槽和输出带回源进程，与独立参考比较。接收者没有读取父进程的张量对象。
 
-源端一页，目标端两页 `(0,1),(1,1)`。逻辑内容摘要在两端均以 `781b7e410d22` 开头，全部 48 个张量逐元素一致。目标版本仍为 1，epoch 增为 2。目标本地重新建立 red v1 的索引，blue 不命中。源端清空页池后，目标领取待消费输入并继续执行。
+源端一页，目标端两页 `(0,1),(1,1)`。逻辑内容摘要在同一设备的两端相等，CPU 前缀为 `781b7e410d22`，H20 为 `0c4755160689`。逐个比较同设备、同切分的全部 48 个张量，均相等。目标版本仍为 1，epoch 增为 2。目标本地重新建立 red v1 的索引，blue 不命中。源端清空页池后，目标领取待消费输入并继续执行。
 
 ### 3.4 设备与提交条件
 
@@ -97,10 +97,10 @@ sequenceDiagram
 
 先对同一份长度 4 的快照分别替换行号表地址和传入错误的图代次，输入固定为 `220`，读出 `[0]`。每次仅执行一次 eager，显式决定丢弃。两次都核对句柄、内容、页表、空闲计数和写者释放。CPU 用 `Image.allocate/warm/stage/forward` 计算实际静态张量，再只在反例区间临时设置候选的就绪标志。地址来自实际张量，捕获对象为空。调用前先断言准入失败，避免把宿主注入当作发射。真实设备模式要求本地完成捕获，负例直接使用实际图像。
 
-| 正式续跑 | 输入 | 预测 | 目标版本与长度 | CPU 实测 |
-|---|---:|---:|---|---|
-| 1 | 220 | 16 | 2、5 | `not-captured`，eager 一次，提交 0。另与恢复后的静态计算对照 logits 和 48 槽 |
-| 2 | 16 | 13 | 3、6 | `not-captured`，eager 一次，提交 0 |
+| 正式续跑 | 输入 | 预测 | 目标版本与长度 | CPU 实测 | 单张 H20 实测 |
+|---|---:|---:|---|---|---|
+| 1 | 220 | 16 | 2、5 | `not-captured`，eager 一次，提交 0。另与静态计算对照 logits 和 48 槽 | 图提交 7，动态上下文 6，尾页 `(2,3)`，状态 `217f276d65ef…` |
+| 2 | 16 | 13 | 3、6 | `not-captured`，eager 一次，提交 0 | 图提交 7，动态上下文 6，尾页 `(3,1)`，状态 `157dca4e5037…` |
 
 两步的所有 logits 与独立同切分 HF 最大绝对差均为 0。恢复点、第一次和第二次发布分别检查 48 槽。源端四次模型调用为混合批、取消、试算与重放。目标端四次为两个丢弃探针和两个正式步骤。静态计算、预热和 HF 调用不计入 `PackedEntry.calls`。目标只安装一次，双方各自的 12 组页最终全部回收。
 
@@ -108,7 +108,7 @@ sequenceDiagram
 
 矩阵按一次运行的证据取值。每一格保留输入事实、受检效果、预期值、真实值和依据。下表将相同类型合并展示，括号内为记录数。
 
-| 条件 | 预期与 CPU 观察 | 被拒绝或回退后的行为 |
+| 条件 | 预期与运行观察 | 被拒绝或回退后的行为 |
 |---|---|---|
 | 同前缀 red、blue、基础、red v2（4） | `direct` 为真、假、假、假 | 仅 red v1 可分支，强行将 pin 交给 blue 也被拒绝 |
 | 取消、部分接受、接受段重放（3） | `publish` 为假、假、真 | 前两次不发布，第三次仅推进一行 |
@@ -118,8 +118,8 @@ sequenceDiagram
 | 完整包交给 blue（1） | `write=false`，身份不兼容 | 目标同样无预留，原 red 交接可继续 |
 | 用 READY 代替 GRANT（1） | `write=false`，`bad grant` | 私有两页保留，空闲 10，无可见历史 |
 | 安装后尚未领取（1） | `write=false`，首步被拒绝 | 快照可见，不能提交模型，准备图也失败 |
-| 正式两步（4） | 两次 `publish=true`，CPU 两次 `graph=false` | 同一目标端继续生成，不回源重新预填 |
-| 图行号表移动、捕获代次不符（2） | `graph=false`，依次 `address-changed`、`not-captured` | 两个宿主守卫探针各一次 eager、零发射，按测试决定丢弃 |
+| 正式两步（4） | 两次 `publish=true`，CPU 两次 `graph=false`，H20 两次 `graph=true` | 同一目标端继续生成，不回源重新预填 |
+| 图行号表移动、捕获代次不符（2） | `graph=false`，依次 `address-changed`、`not-captured` | 各一次 eager、零发射，按测试决定丢弃。H20 直接使用已捕获的图，`host_injection=false` |
 
 独立小模型测试每例重建端点。另有只删除 `layer0.recurrent` 一个槽、READY 后撤销并释放两页、相同适配器内容不同版本、合法领取后给错首项、旧 epoch、错误本地配方、重放阶段再取消等反例。改变一个条件即可触发失败，无需先通过整条真实模型路径。模型权重和页表完整性、声明的身份以及写者授权各有检查点。
 
@@ -154,7 +154,46 @@ python examples/qwen35/verify_matrix.py "$MODEL" --device cuda --output build/re
   --replay build/matrix-gpu
 ```
 
-设备模式要求两个进程使用同一张已分配设备，目标端重新捕获，正式每步 7 次分段发射、6 次上下文执行、完成栅栏和一次发布。设备回退探针仍须零发射。计数是待检条件，本轮没有得到 H20 结果。独立硬件时间线、节点数与性能还需特定采集，不能由提交计数推断。旧单请求实验、`trace-replay` 及前序独立设备验证均不计入本轮联合覆盖。
+用 [#17 的 `49e8ad3`](https://github.com/jiweibo/RSInfra/commit/49e8ad37f311f77ae4b0752ae392df8a4652ae35) 在同一张 H20 上运行上述两条命令。使用 PyTorch 2.11.0+cu130 和 Transformers 5.14.1，每个进程设置四个 CPU 线程。每次都重新加载模型、创建两个独立进程并重做完整交接。`matrix.json` 和五份 MLIR 分别逐字节相同。两次均通过全部 19 个观测和 2,048 组逻辑检查。目标正式两步在 `target.steps` 中均为 `guard=graph`、`backend=cuda-graph`，每步提交七段，实际执行六次动态上下文，最后 `record → wait` 并发布一次。目标的 `execution` 里，领取前的失败步骤为零次模型调用，两个回退探针各有 101 次 Python 站点返回，后两步回放都没有重新进入这些 Python 站点。源、目标各自释放 12 组页。
+
+### 5.1 在两个进程上独立检查设备提交
+
+单独重跑同一个 `verify_matrix.py`，无需修改模型、放置协议或宿主提交函数。用 Nsight Systems 记录整个应用进程树，覆盖负例、捕获和两次续跑。该采集与未开启 profiler 的独立进程重放分开，不比较耗时。先确认 `nsys -v`，输出文件名使用新路径。
+
+```bash
+nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+  --cuda-trace-scope=process-tree --cuda-graph-trace=node --kill=none \
+  -o build/matrix-trace python -u examples/qwen35/verify_matrix.py "$MODEL" \
+  --device cuda --output build/matrix-profiled
+nsys export --type=sqlite --output=build/matrix-trace.sqlite build/matrix-trace.nsys-rep
+nsys stats -r cuda_api_sum,cuda_gpu_kern_sum build/matrix-trace.sqlite
+```
+
+用 `cuda_api_sum` 检查捕获和提交次数，再从 `build/matrix-trace.sqlite` 按进程归属复核。以下查询使用 Nsight Systems 2026.1.1 的 `globalTid` 编码，与[单请求分析器](../examples/qwen35/analyze_decode.py) 采用相同的进程掩码。按进程区分运行时记录，避免把 Prefill 的普通 kernel 算进目标进程的图中。
+
+```sql
+WITH launches AS (
+  SELECT (a.globalTid & ~16777215) AS pid, a.correlationId, a.start
+  FROM CUPTI_ACTIVITY_KIND_RUNTIME a JOIN StringIds s ON a.nameId = s.id
+  WHERE s.value LIKE '%GraphLaunch%'
+)
+SELECT count(DISTINCT a.correlationId) AS launches,
+       count(k.graphNodeId) AS activities, count(DISTINCT k.graphNodeId) AS kernel_nodes
+FROM (SELECT DISTINCT globalPid FROM CUPTI_ACTIVITY_KIND_KERNEL) p
+LEFT JOIN launches a ON a.pid = p.globalPid
+LEFT JOIN CUPTI_ACTIVITY_KIND_KERNEL k ON k.globalPid = a.pid
+  AND k.correlationId = a.correlationId AND k.graphNodeId != 0
+GROUP BY p.globalPid ORDER BY launches
+```
+
+这次采集的 `cuda_api_sum` 在 `cudaStreamBeginCapture`、`cudaStreamEndCapture`、`cudaGraphInstantiateWithFlags` 三行各有 7 次，`cudaGraphLaunch` 有 14 次。按进程查询得到以下两行。
+
+| 进程所执行的路径 | 图提交 | 图内 kernel 活动 | 不同 kernel 节点 ID |
+|---|---:|---:|---:|
+| Prefill，普通 Plan | 0 | 0 | 0 |
+| Decode，本地 CudaPlan | 14 | 3908 | 1954 |
+
+按同一进程掩码核对，捕获、实例化与图提交属于同一个进程，七次实例化全部早于第一次提交。只有 [目标端 `decode`](../examples/qwen35/verify_matrix.py) 调用 `plan.prepare`。按 `correlationId` 关联并按运行时发射时间排序，七段图内 kernel 活动数 `314、321、321、321、321、321、35` 重复两遍，对应段的节点 ID 集合一致。图节点 ID 只在本次采集内比较。带 profiler 的这次结果也逐字节重现了先前的 JSON 和五份 MLIR。这里没有测交接耗时或服务吞吐。
 
 ## 6. 保留与缺口
 

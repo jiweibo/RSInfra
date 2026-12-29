@@ -19,12 +19,14 @@ from hf_import import REVISION, load
 from lora import TARGET, AdapterStore, fixture
 from packed_model import PackedModel
 from plan import Plan
+from reference import load_reference
 from transfer import storage
 from verify import check
-from verify_engine import compare, compare_slots
-from verify_lora import expect_error
+from verify_engine import compare, compare_slots, difference, hf_slots
+from verify_lora import direct, expect_error
 
 PROMPT = (248045, 846, 198)
+PREFIXES = {"A": PROMPT, "B": (248045, 846, 199)}
 
 
 def install(db, version):
@@ -97,7 +99,33 @@ def benchmark(plans, token, device, repeat):
     }
 
 
-def exercise(plans, device):
+def hf_oracle(path, device, plan):
+    """Rebuild the two prefixes in an independent model after the benchmark has finished."""
+    _, model = load_reference(path, device)
+    up = model.model.language_model.layers[0].mlp.up_proj.weight
+    up.copy_(direct(up, *fixture(plan.model.c, 17, 2), 1.0))
+    caches = {}
+
+    def check_step(name, ids, actual=None):
+        result = model(
+            input_ids=torch.tensor([ids], device=device),
+            past_key_values=caches.get(name),
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        caches[name] = result.past_key_values
+        reference = hf_slots(caches[name])
+        compare_slots(snapshot(plan, name), reference, name + " HF state")
+        if actual is not None:
+            compare(actual, result.logits[0], name + " HF logits")
+            return {"logits": difference(actual, result.logits[0]), "slots": len(reference)}
+
+    for name, prompt in PREFIXES.items():
+        check_step(name, prompt)
+    return check_step
+
+
+def exercise(plans, device, oracle=None):
     test = plans[1]
     db = test.store
     token = 220
@@ -143,6 +171,8 @@ def exercise(plans, device):
                 "trace": trace,
             }
         )
+        if oracle is not None:
+            steps[-1]["hf"] = oracle(name, ids, actual)
     if device == "cuda":
         check(steps[0]["trace"]["pages"][0][0] != steps[2]["trace"]["pages"][0][0], "same physical page")
     check([s["token"] for s in steps[:2]] == [220, 16], "stream baseline changed")
@@ -244,7 +274,7 @@ def profile(plan):
 
 
 @torch.inference_mode()
-def run(path, device, output, repeat, trace_only):
+def run(path, device, output, repeat, trace_only, *, hf=False):
     output.mkdir(parents=True, exist_ok=False)
     model = PackedModel(*load(path, device), lora=True)
     control, test = (AdapterStore(model, 16) for _ in range(2))
@@ -253,7 +283,7 @@ def run(path, device, output, repeat, trace_only):
     for plan in plans:
         handle = install(plan.store, 1)
         handles.append(handle)
-        for name, prompt in [("A", PROMPT), ("B", (248045, 846, 199))]:
+        for name, prompt in PREFIXES.items():
             plan.store.open(name, adapter=handle)
             scores = one(plan, name, prompt)
             if name == "A":
@@ -278,7 +308,7 @@ def run(path, device, output, repeat, trace_only):
         if device == "cuda":
             report["timing"] = benchmark(plans, 220, device, repeat)
             print("timing", report["timing"], flush=True)
-        report["steps"] = exercise(plans, device)
+        report["steps"] = exercise(plans, device, hf_oracle(path, device, graph) if hf else None)
         print("steps", [s["token"] for s in report["steps"]], flush=True)
         if device == "cuda":
             report["guards"] = negative(plans, generation)
@@ -299,11 +329,15 @@ if __name__ == "__main__":
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repeat", type=int, default=16)
-    parser.add_argument("--trace-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--trace-only", action="store_true")
+    mode.add_argument(
+        "--hf", action="store_true", help="Also check both histories against Transformers after timing"
+    )
     args = parser.parse_args()
     check(
         args.repeat >= 4 and args.repeat % 2 == 0 and (not args.trace_only or args.device == "cuda"),
         "need even repeat >= 4 and CUDA for profiling",
     )
     torch.set_num_threads(4)
-    run(args.model, args.device, args.output, args.repeat, args.trace_only)
+    run(args.model, args.device, args.output, args.repeat, args.trace_only, hf=args.hf)
