@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+**第一次读 IR**　同一批请求算了四行、读出两行，为什么只提交三行？从 [5 分钟导读](docs/ir-guide.md)开始，再用 [15 分钟在 CPU 上跟跑](docs/ir-walkthrough.md)，无需下载模型。沿[源码导航](docs/ir-walkthrough.md#源码导航)追到提交点后，读 [#19 的体系复审](docs/ir-system-review.md)，了解哪些条件会让状态、历史和输出不一致。
+
 [RFC 0023 · 分布式执行](docs/distributed-execution.md) 用[一套 MLIR 计划](examples/mlir/distributed.mlir)表达 TP、PP、EP、CP 的切分、通信和完成条件。[CPU 双进程对照](examples/models/verify_distributed.py)覆盖真实 Pythia 层和完整两段模型，以及合成专家路由和因果注意力。PP 在两段都完成后一次发布 12 个 KV 槽。尚未验证多设备执行。
 
 [RFC 0022 · 特性组合验收](docs/feature-matrix.md) 跟踪同一个 red 请求从三种有效权重的混合批，经前缀分支、分页和部分接受，到另一进程恢复并续跑。[组合规则](examples/mlir/composition.mlir) 与[双进程程序](examples/qwen35/verify_matrix.py)分别检查可见状态、许可和设备条件。单张 H20 上目标进程在领取首项后本地捕获，两个 Decode 步骤各提交七段图，重建进程后可重放。
@@ -24,7 +26,7 @@
 
 **架构提案 · Draft**　这里把 RSI（Recursive Self-Improvement）理解为：引擎在服务期间持续积累证据，Agent 据此改进推理实现和搜索策略。仓库包含最小 RSI Dialect、候选选型原型和已在单张 H20 上跑通的 [Qwen3.5-0.8B 文本执行器](examples/qwen35/README.md)。完整推理服务仍在设计中。
 
-[RFC 0003–0012 统一架构评审](docs/ir-architecture-review.md) 从同一批请求和一次候选替换出发，标出各层的决策权、实际执行路径和可复现的反例。
+[RFC 0003–0023 体系复审](docs/ir-system-review.md) 以 #19 为基线，复核 #12 的修订和后续新增路径。[早期架构评审](docs/ir-architecture-review.md) 保留了 #8 时点的 RFC 0003–0012 结论。
 
 **当前设计入口**　[RFC 0006 · Model IR](docs/model-ir.md) 给出 Qwen3.5 打包入口的正式契约、HF 导入命令、状态槽和逐站点验证。[RFC 0007 · State IR](docs/state-ir.md) 规定 24 组状态的所有权、暂存、按序列发布与失败恢复。[RFC 0008 · Engine IR](docs/engine-ir.md) 从同一份模型执行整段 Prefill、逐步 Decode、Chunked Prefill 和 Mixed Batch。
 
