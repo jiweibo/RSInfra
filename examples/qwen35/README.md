@@ -2,12 +2,12 @@
 
 ## 计划驱动的分段 CUDA Graph
 
-[设备计划与验收口径](../../docs/cuda-plan.md) 使用下文固定的 `MODEL`。CPU 独立执行捕获用的静态算子并对照 eager。单卡命令要求真实捕获和完整的七段提交，另用 Nsight Systems 验证两个步骤的设备记录。使用新目录，把计时与采集分开。
+[设备计划与验收口径](../../docs/cuda-plan.md) 使用下文固定的 `MODEL`。CPU 独立执行捕获用的静态算子并对照 eager。单卡命令要求真实捕获和完整的七段提交，另用 Nsight Systems 验证两个步骤的设备记录。加 `--hf` 可在计时结束后用另一份 Transformers 模型验算，需预留额外显存。使用新目录，把计时与采集分开。
 
 ```bash
 RSI_OPT="$PWD/build/native/rsi-opt" uv run --no-project --python 3.12 examples/qwen35/test_cuda_plan.py
 uv run --no-project --python 3.12 examples/qwen35/verify_cuda_plan.py "$MODEL" --device cpu --output build/cuda-plan-cpu
-python examples/qwen35/verify_cuda_plan.py "$MODEL" --device cuda --repeat 16 --output build/cuda-plan-gpu
+python examples/qwen35/verify_cuda_plan.py "$MODEL" --device cuda --repeat 16 --hf --output build/cuda-plan-hf
 bash examples/qwen35/trace_plan.sh "$MODEL" build/plan-trace
 ```
 
