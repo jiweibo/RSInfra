@@ -11,7 +11,7 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 
-from check_flow import audit, fingerprint
+from check_flow import VOCAB, audit, fingerprint
 
 
 def reject(label, fn):
@@ -30,7 +30,34 @@ def flow_controls(source):
         shutil.copytree(source, folder)
         file = folder / "flow.json"
         original = json.loads(file.read_text())
+        turns = [turn for turn in original["timeline"] if turn["event"] == "step"]
+        replay, = [i for i, turn in enumerate(turns) if turn["grants"][0][1] == "replay"]
+        owner = turns[replay]["grants"][0][0]
+        end = turns[replay]["published"][owner]
+        result, = [
+            i for i, row in enumerate(original["checks"])
+            if row["seq"] == owner and row["length"] == end["length"]
+        ]
+        prediction, = original["checks"][result]["tokens"]
+        wrong = (prediction + 1) % VOCAB
+
+        def reject_flow(label, data):
+            # Simulate a valid transport checksum. The v2 checker must still verify semantics.
+            payload = json.dumps(data)
+            checksum = fingerprint(payload)
+            file.write_text(payload)
+            if fingerprint(file.read_text()) != checksum:
+                raise AssertionError("corrupted test input")
+            reject(label, lambda: audit(folder))
+
         for label, path, value in [
+            ("wrong replay prediction", ("checks", result, "tokens"), [wrong]),
+            ("missing prediction", ("checks", result, "tokens"), []),
+            ("non-integer prediction", ("checks", result, "tokens"), [float(prediction)]),
+            ("out-of-vocabulary prediction", ("checks", -1, "tokens"), [VOCAB]),
+            ("wrong replay owner", ("checks", result, "seq"), "other"),
+            ("wrong replay readout", ("checks", result, "rows"), [0]),
+            ("wrong correction", ("correction",), wrong),
             ("wrong MLP site", ("execution", 10, "sites", 5, 0), "decoder.layers[24].mlp"),
             ("wrong B epoch", ("execution", 10, "views", 1, "epoch"), 123),
             ("wrong result epoch", ("execution", 10, "published", "A", "epoch"), 123),
@@ -50,8 +77,31 @@ def flow_controls(source):
             for key in path[:-1]:
                 obj = obj[key]
             obj[path[-1]] = value
-            file.write_text(json.dumps(data))
-            reject(label, lambda: audit(folder))
+            reject_flow(label, data)
+        # Keep the duplicated execution and timeline fields in agreement.
+        for label in ("checks order", "readout order", "wrong version", "wrong consumption",
+                      "only consumer changed", "missing field", "missing record"):
+            data = deepcopy(original)
+            rows = data["checks"]
+            steps = [turn for turn in data["timeline"] if turn["event"] == "step"]
+            if label == "checks order":
+                rows[result - 1], rows[result] = rows[result], rows[result - 1]
+            elif label == "missing field":
+                del rows[result]["tokens"]
+            elif label == "missing record":
+                del rows[result]
+            elif label == "readout order":
+                for record in (steps[replay - 1], data["execution"][replay - 1]):
+                    record["frame"]["readouts"].reverse()
+            elif label == "wrong version":
+                for record in (steps[replay], data["execution"][replay]):
+                    record["published"][owner]["version"] += 1
+            else:
+                for record in (steps[replay + 1], data["execution"][replay + 1]):
+                    record["frame"]["tokens"] = [wrong]
+                if label == "wrong consumption":
+                    data["correction"] = wrong
+            reject_flow(label, data)
         bound = folder / "bound.mlir"
         changed = bound.read_text().replace("@mlp_selected(", "@mlp(", 1)
         bound.write_text(changed)

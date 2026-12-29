@@ -40,7 +40,7 @@ class Scheduler:
         self._enqueue(view, tokens, kind, read, retire, None)
 
     def _enqueue(self, view, tokens, kind, read, retire, ticket):
-        require(not self.running and self.store.view(view.seq) is view, "busy or stale admission")
+        require(not self.running and self.store.is_current(view), "busy or stale admission")
         require(kind in ("prefill", "decode", "trial", "replay"), "unknown work kind")
         require(not any(item.work.view.seq == view.seq for item in self.waiting), "duplicate request")
         ids = tuple(tokens)
@@ -79,7 +79,7 @@ class Scheduler:
                 continue
             require((entry.kind in ("trial", "replay")) == (ticket is not None), "unauthorized trial")
             view, ids = entry.work.view, entry.work.tokens
-            require(self.store.view(view.seq) is view, "stale queued work")
+            require(self.store.is_current(view), "stale queued work")
             atomic = entry.kind != "prefill"
             busy = view.seq in self.store._busy
             q, pages, limited, short = self.rules.grant(
@@ -148,21 +148,21 @@ class Scheduler:
         before = self.engine.model.calls
         try:
             result = self.engine.step([work for _, work in selected], rows, decide=decide)
-        except Exception:
-            # Reservations have unwound. No implicit retry or stale work at the queue head.
-            self.waiting = [x for x in deferred if self.store.view(x.work.view.seq) is x.work.view]
+        except BaseException:
             record.update(
                 event="failed",
                 charged=record["charged"] if self.engine.model.calls > before else 0,
                 free_after=self.store.free,
-                next=[x.work.view.seq for x in deferred],
             )
             raise
         finally:
             self.running = False
+            # Decisions may close a deferred owner or reuse its name. Never retry a selected item.
+            self.waiting = [x for x in deferred if self.store.is_current(x.work.view)]
+            if record["event"] == "failed":
+                record["next"] = [x.work.view.seq for x in self.waiting]
         trace = self.engine.history[-1]
         record.update(event="step", frame=trace["frame"], published=trace["published"], released=[])
-        self.waiting = [x for x in deferred if self.store.view(x.work.view.seq) is x.work.view]
         for entry, work in selected:
             seq = work.view.seq
             if seq not in result:

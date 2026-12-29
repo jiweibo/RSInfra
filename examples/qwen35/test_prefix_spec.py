@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
-from engine_ir import Work
+from engine_ir import Engine, Work
 from plan import Plan
 from prefix_spec import Session
 from test_schedule import PackedModel, queue, tiny
@@ -48,6 +48,47 @@ class PrefixTests(unittest.TestCase):
         self.assertEqual(self.db.view("C").length, 6)
         self.assertFalse(self.db._pins)
 
+    def test_cold_and_cached_token_domain(self):
+        z, db = self.session, self.db
+        z.step([Work(z.open("one"), (1,))], [0])
+        pin = z.remember("one")
+        refs, entries, owners = db.refs.copy(), dict(z.entries), dict(z.ledger)
+        snapshot = db.snapshot(db.view("one"))
+        for ids in ((True,), (1.0,), (1, False), (1, -1), (1, self.model.c.vocab_size), (1,) * 129):
+            cuts = (1,) if len(ids) == 1 else (1, len(ids) - 1)
+            with self.subTest(ids=ids):
+                cold = Engine(self.model)
+                calls = self.model.calls
+                with self.assertRaises(ValueError):
+                    cold.step([Work(cold.store.open("cold"), ids)], [0])
+                with patch.object(z.rules, "compatible", side_effect=AssertionError("lookup too early")):
+                    with self.assertRaises(ValueError):
+                        z.lookup(ids, cuts)
+                    with self.assertRaises(ValueError):
+                        z.branch("bad", ids, cuts)
+                self.assertEqual(self.model.calls, calls)
+                self.assertEqual((db.refs, z.entries, z.ledger), (refs, entries, owners))
+                self.assertIs(z.lookup((1,), (1,))[1], pin)
+        view, rest = z.branch("reader", iter((1, 2)), (1, 1))
+        self.assertEqual((view.length, rest), (1, (2,)))
+        equal_slots(db.snapshot(view), snapshot)
+        db.close(view)
+        self.assertEqual(db.refs, refs)
+
+    def test_reserved_token_after_compatible_prefix(self):
+        c, weights = tiny()
+        c.blocked_tokens = (6,)
+        z = Session(Plan(queue(PackedModel(c, weights)).engine))
+        z.step([Work(z.open("P"), (1,))], [0])
+        pin = z.remember("P")
+        with self.assertRaisesRegex(ValueError, "text tokens"):
+            z.branch("bad", (1, 6), (1, 1))
+        with self.assertRaisesRegex(ValueError, "text tokens"):
+            z.step([Work(z.open("cold"), (1, 6))], [1])
+        self.assertIs(z.lookup((1,), (1,))[1], pin)
+        self.assertNotIn("bad", z.ledger)
+        self.assertEqual(z.current("cold").tokens, ())
+
     def test_identity_and_kv_only_miss(self):
         identity = self.session.identity()
         for i in range(len(identity)):
@@ -62,6 +103,75 @@ class PrefixTests(unittest.TestCase):
             self.assertIsNone(self.session.lookup((1, 2, 3), (3,)))
         with self.assertRaisesRegex(ValueError, "invalid cuts"):
             self.session.lookup((1, 2), (1,))
+
+    def test_reused_work_cannot_rename_a_cached_prefix(self):
+        ids, other = (2, 5, 7), (1, 4, 8)
+        z = self.session
+        work = [Work(z.open("P"), ids)]
+
+        def reuse(item, scores):
+            work[0] = Work(item.view, other)
+            return 3
+
+        actual = z.step(work, [2], decide=reuse)["P"]
+        h = z.current("P")
+        self.assertEqual((h.tokens, h.cuts, h.view.length), (ids, (3,), 3))
+        z.remember("P")
+        self.assertIsNone(z.lookup(other, (3,)))
+        child, rest = z.branch("child", ids, (3,))
+        self.assertFalse(rest)
+        # Independent continuous Store, without Session, prefix lookup or callback.
+        ref = Engine(self.model)
+        expected = ref.step([Work(ref.store.open("ref"), ids)], [2])["ref"]
+        self.assertTrue(torch.equal(actual, expected))
+        start = ref.store.snapshot(ref.store.view("ref"))
+        equal_slots(self.db.snapshot(child), start)
+        actual = z.step([Work(child, (7,))], [0])["child"]
+        expected = ref.step([Work(ref.store.view("ref"), (7,))], [0])["ref"]
+        self.assertTrue(torch.equal(actual, expected))
+        equal_slots(self.db.snapshot(self.db.view("child")), ref.store.snapshot(ref.store.view("ref")))
+        equal_slots(self.db.snapshot(h.view), start)
+
+    def test_reused_readouts_cannot_authorize_wrong_draft(self):
+        z = self.session
+        rows = [0, 2]
+
+        def reorder(item, scores):
+            rows.reverse()
+            return 3
+
+        scores = z.step([Work(z.open("P"), (2, 5, 7))], rows, decide=reorder)["P"]
+        first, last = scores.argmax(-1).tolist()
+        self.assertNotEqual(first, last)
+        before = z.current("P")
+        self.assertEqual(before.prediction, last)
+        trial = z.trial("P", (first,))
+        self.assertEqual(trial.tick(), "complete")
+        self.assertEqual((trial.accepted, trial.next_input), (0, last))
+        self.assertIs(z.current("P").view, before.view)
+
+    def test_one_shot_inputs_and_ordered_readouts(self):
+        z = self.session
+        for i, rows in enumerate(((), (0,), (3, 2, 2, 0), (0, 3, 1, 2))):
+            a, b = f"P{i}", f"Q{i}"
+            tokens = [2, 5, 7]
+            work = [Work(z.open(a), tokens), Work(z.open(b), (8,))]
+
+            def recycle(item, scores):
+                tokens.clear()
+                work.clear()
+                return len(item.tokens)
+
+            out = z.step(iter(work), iter(rows), decide=recycle)
+            for name, ids, offset in ((a, (2, 5, 7), 0), (b, (8,), 3)):
+                ref = Engine(self.model)
+                full = ref.step([Work(ref.store.open(name), ids)], range(len(ids)))[name]
+                selected = [r - offset for r in rows if offset <= r < offset + len(ids)]
+                self.assertTrue(torch.equal(out[name], full[selected]))
+                last = full[-1].argmax().item() if len(ids) - 1 in selected else None
+                h = z.current(name)
+                self.assertEqual((h.tokens, h.cuts, h.prediction), (ids, (len(ids),), last))
+                equal_slots(self.db.snapshot(h.view), ref.store.snapshot(ref.store.view(name)))
 
     def test_zero_partial_all(self):
         first = self.session.current("A").prediction

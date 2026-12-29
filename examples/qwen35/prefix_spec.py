@@ -3,7 +3,8 @@
 from dataclasses import dataclass, replace
 
 from acceptance import Proposal, Ticket
-from packed_model import require
+from engine_ir import Work
+from packed_model import require, validate_tokens
 from rules import Rules
 from schedule import Scheduler
 
@@ -62,7 +63,7 @@ class Session:
 
     def current(self, seq):
         h = self.ledger[seq]
-        require(self.store.view(seq) is h.view, "stale history")
+        require(h.view.seq == seq and self.store.is_current(h.view), "stale history")
         return h
 
     def open(self, seq, *, adapter=None):
@@ -71,6 +72,11 @@ class Session:
         return view
 
     def step(self, work, readouts, *, decide=None):
+        # Callbacks may recycle caller-owned containers. Pin only the small host inputs,
+        # preserving the exact view and ticket objects used to authorize this call.
+        work = tuple(Work(x.view, tuple(x.tokens), x.ticket) for x in work)
+        readouts = tuple(readouts)
+        require(work, "empty work")
         for item in work:
             if item.ticket is not None:
                 require(
@@ -138,15 +144,18 @@ class Session:
             self.evict(key)
 
     def lookup(self, tokens, cuts, *, adapter=None):
-        requested = self._identity_for(adapter)
+        tokens, cuts = tuple(tokens), tuple(cuts)
+        validate_tokens(self.model.c, tokens)
+        require(len(tokens) <= self.model.c.max_position_embeddings, "invalid context length")
         require(all(type(n) is int and n > 0 for n in cuts) and sum(cuts) == len(tokens), "invalid cuts")
+        requested = self._identity_for(adapter)
         best, hit = 0, None
         for key, (pin, prediction) in self.entries.items():
             identity, ids, parts = key
             matches = tuple(a == b for a, b in zip(identity, requested, strict=True))
             compatible = self.rules.compatible(*matches)
-            prefix = len(ids) if tuple(tokens[: len(ids)]) == ids else 0
-            exact = tuple(cuts[: len(parts)]) == parts
+            prefix = len(ids) if tokens[: len(ids)] == ids else 0
+            exact = cuts[: len(parts)] == parts
             complete = self.store.covers(pin, len(ids))
             if self.rules.longer(len(ids), prefix, best, complete, compatible, exact):
                 require(
@@ -157,13 +166,14 @@ class Session:
         return hit
 
     def branch(self, seq, tokens, cuts, *, adapter=None):
+        tokens = tuple(tokens)
         hit = self.lookup(tokens, cuts, adapter=adapter)
         if not hit:
-            return self.open(seq, adapter=adapter), tuple(tokens)
+            return self.open(seq, adapter=adapter), tokens
         (_, ids, parts), pin, prediction = hit
         view = self.store.open(seq, pin=pin, **({"adapter": adapter} if adapter is not None else {}))
         self.ledger[seq] = History(view, ids, parts, prediction)
-        return view, tuple(tokens[len(ids) :])
+        return view, tokens[len(ids) :]
 
     def trial(self, seq, draft, *, can_replay=True):
         return Trial(self, seq, tuple(draft), can_replay)

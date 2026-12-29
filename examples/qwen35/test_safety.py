@@ -11,12 +11,13 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import torch
-from engine_ir import Engine
+from engine_ir import Engine, Work
 from packed_model import PackedModel
 from paged import PagedStore
 from plan import Plan
 from prefix_spec import Session
 from rules import LIMIT, MLIR, Rules
+from streams import streamed
 from test_packed_model import tiny
 from test_storage import equal_slots
 
@@ -201,6 +202,71 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual((self.model.calls - before, z.current("B").view.version), (1, 1))
             self.assertEqual(z.store.free, available - 1)
             equal_slots(z.store.snapshot(new), self.old)
+
+    def test_deferred_owner_invalidated_during_decision(self):
+        for dual in (False, True):
+            for action in ("cancel", "close", "cancel-close", "reopen", "fail"):
+                with self.subTest(dual=dual, action=action):
+                    self.check_deferred_owner(dual, action)
+
+    def check_deferred_owner(self, dual, action):
+        db = PagedStore(self.model, 8)
+        engine = streamed(self.model, db) if dual else Engine(self.model, store=db)
+        z = Session(Plan(engine))
+        s = z.scheduler
+        # Give B a real page and an independent pin before it is deferred.
+        z.step([Work(z.open("B"), (6,))], [0])
+        old = db.view("B")
+        saved = db.snapshot(old)
+        z.remember("B")
+        a = z.open("A")
+        before = db.snapshot(a)
+        for view in (a, old, z.open("C")):
+            s.submit(view, (2, 5, 7))
+        failed = ValueError("original decision failure")
+
+        def decide(item, scores):
+            self.assertIs(item.view, a)
+            current = old if action == "close" else s.cancel(old)
+            if action != "cancel":
+                db.close(current)
+            if action == "reopen":
+                self.assertGreater(z.open("B").epoch, current.epoch)
+            if action == "fail":
+                raise failed
+            return 3
+
+        start = self.model.calls
+        if action == "fail":
+            with self.assertRaises(ValueError) as caught:
+                s.tick(limit=3, decide=decide)
+            self.assertIs(caught.exception, failed)
+            self.assertIs(z.current("A").view, a)
+            equal_slots(db.snapshot(a), before)
+        else:
+            out = s.tick(limit=3, decide=decide)
+            self.assertEqual(list(out), ["A"])
+            self.assertEqual((z.current("A").tokens, db.view("A").version), ((2, 5, 7), 1))
+        self.assertEqual(s.rounds[-1]["next"], ["C"])
+        self.assertEqual([x.work.view.seq for x in s.waiting], ["C"])
+        self.assertEqual(s.rounds[-1]["charged"], 3)
+        self.assertFalse(db._busy or s.running)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            s.submit(old, (9,))
+        self.assertEqual(list(s.tick()), ["C"])
+        self.assertFalse(s.tick())
+        self.assertEqual(self.model.calls - start, 2)
+        self.assertEqual(db.view("C").version, 1)
+        if action != "fail":
+            equal_slots(db.snapshot(db.view("A")), db.snapshot(db.view("C")))
+        child, rest = z.branch("reader", (6,), (1,))
+        self.assertFalse(rest)
+        equal_slots(db.snapshot(child), saved)
+        self.assertEqual(db.free, 6 if action == "fail" else 5)
+        z.clear()
+        for name in list(z.ledger):
+            db.close(db.view(name))
+        self.assertEqual(db.refs, [0] * 8)
 
     def test_prelaunch_failure_and_peer(self):
         z = self.start()

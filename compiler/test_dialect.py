@@ -30,6 +30,16 @@ if __name__ == "__main__":
     run(decode)
     run(decode.replace("1 : i64", "2 : i64"), "one-row decode expansion")
     run(decode.replace("1 : i64", "1 : i32"), "one-row decode expansion")
+    storage = (FIXTURES / "storage.mlir").read_text()
+    run(run(storage))
+    copy = next(line for line in storage.splitlines() if "memref.copy %src, %row" in line)
+    extra = """
+    func.call @scatter(%table, %position, %width, %pool, %row) :
+        (memref<?xindex>, index, index, memref<?xbf16>, memref<?xbf16>) -> ()"""
+    run(storage.replace(copy, copy + extra), "illegal storage effect")
+    run(storage.replace(copy, ""), "missing storage effect")
+    run(storage.replace("memref.copy %row, %dst", "memref.copy %pool, %dst"), "illegal storage effect")
+    run(storage.replace(copy, extra.replace("@scatter", "@gather")), "recursive storage effect")
     plan = (FIXTURES / "plan.mlir").read_text()
     run(run(plan))
     run(plan.replace("@event(%e)", "@event(%d)"), "broken event dependency")
