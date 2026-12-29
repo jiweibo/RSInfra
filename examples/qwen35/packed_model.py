@@ -27,6 +27,13 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def validate_tokens(c, tokens):
+    """Check the complete text input before either a cold call or a prefix comparison."""
+    require(type(tokens) is tuple and all(type(x) is int for x in tokens), "expected integers in tokens")
+    require(0 < len(tokens) < 2**31 and all(0 <= x < c.vocab_size for x in tokens), "invalid tokens")
+    require(not set(c.blocked_tokens).intersection(tokens), "expected text tokens")
+
+
 @dataclass(frozen=True)
 class Frame:
     tokens: tuple[int, ...]
@@ -36,14 +43,14 @@ class Frame:
     past_splits: tuple[int, ...]
 
     def validate(self, c):
+        validate_tokens(c, self.tokens)
         t = len(self.tokens)
-        for name in model_ir.FRAME:
+        for name in model_ir.FRAME[1:]:
             values = getattr(self, name)
             require(
                 type(values) is tuple and all(type(x) is int for x in values),
                 f"expected integers in {name}",
             )
-        require(0 < t < 2**31 and all(0 <= x < c.vocab_size for x in self.tokens), "invalid tokens")
         require(
             self.segments
             and self.segments[0] == 0
@@ -54,7 +61,6 @@ class Frame:
         require(
             len(self.past_splits) == len(self.segments) and self.past_splits[0] == 0, "invalid past_splits"
         )
-        require(not set(c.blocked_tokens).intersection(self.tokens), "expected text tokens")
         require(len(self.positions) == t, "positions length")
         for (l, r), (a, b) in zip(pairwise(self.segments), pairwise(self.past_splits), strict=True):
             past = b - a

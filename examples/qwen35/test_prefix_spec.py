@@ -48,6 +48,47 @@ class PrefixTests(unittest.TestCase):
         self.assertEqual(self.db.view("C").length, 6)
         self.assertFalse(self.db._pins)
 
+    def test_cold_and_cached_token_domain(self):
+        z, db = self.session, self.db
+        z.step([Work(z.open("one"), (1,))], [0])
+        pin = z.remember("one")
+        refs, entries, owners = db.refs.copy(), dict(z.entries), dict(z.ledger)
+        snapshot = db.snapshot(db.view("one"))
+        for ids in ((True,), (1.0,), (1, False), (1, -1), (1, self.model.c.vocab_size), (1,) * 129):
+            cuts = (1,) if len(ids) == 1 else (1, len(ids) - 1)
+            with self.subTest(ids=ids):
+                cold = Engine(self.model)
+                calls = self.model.calls
+                with self.assertRaises(ValueError):
+                    cold.step([Work(cold.store.open("cold"), ids)], [0])
+                with patch.object(z.rules, "compatible", side_effect=AssertionError("lookup too early")):
+                    with self.assertRaises(ValueError):
+                        z.lookup(ids, cuts)
+                    with self.assertRaises(ValueError):
+                        z.branch("bad", ids, cuts)
+                self.assertEqual(self.model.calls, calls)
+                self.assertEqual((db.refs, z.entries, z.ledger), (refs, entries, owners))
+                self.assertIs(z.lookup((1,), (1,))[1], pin)
+        view, rest = z.branch("reader", iter((1, 2)), (1, 1))
+        self.assertEqual((view.length, rest), (1, (2,)))
+        equal_slots(db.snapshot(view), snapshot)
+        db.close(view)
+        self.assertEqual(db.refs, refs)
+
+    def test_reserved_token_after_compatible_prefix(self):
+        c, weights = tiny()
+        c.blocked_tokens = (6,)
+        z = Session(Plan(queue(PackedModel(c, weights)).engine))
+        z.step([Work(z.open("P"), (1,))], [0])
+        pin = z.remember("P")
+        with self.assertRaisesRegex(ValueError, "text tokens"):
+            z.branch("bad", (1, 6), (1, 1))
+        with self.assertRaisesRegex(ValueError, "text tokens"):
+            z.step([Work(z.open("cold"), (1, 6))], [1])
+        self.assertIs(z.lookup((1,), (1,))[1], pin)
+        self.assertNotIn("bad", z.ledger)
+        self.assertEqual(z.current("cold").tokens, ())
+
     def test_identity_and_kv_only_miss(self):
         identity = self.session.identity()
         for i in range(len(identity)):
