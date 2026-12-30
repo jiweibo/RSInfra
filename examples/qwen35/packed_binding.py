@@ -4,18 +4,20 @@ import hashlib
 import inspect
 from dataclasses import dataclass
 
+import model_ir
 import native
 from executor import lower
 from framework import Implementation, Registry, Request, materialize
 from iree.compiler import ir
 from lora import lora_mlp, project
-from packed_model import require, verify_model
+from packed_model import require, segment_mlp, verify_model
 from torch.nn import functional as F
 
 SITE = "decoder.layers[0].mlp"
 CONTRACT = "qwen35.packed.mlp@1"
 DEFAULT = "torch.mlp"
 ROUTED = "torch.lora_mlp"
+SEGMENTED = "torch.segment_mlp"
 UP_FIRST = "torch.mlp.up_first@1"
 
 
@@ -26,7 +28,7 @@ def up_first(x, gate, up, down):
     return F.linear(activated * projected, down)
 
 
-CATALOG = {DEFAULT: native.mlp, UP_FIRST: up_first, ROUTED: lora_mlp}
+CATALOG = {DEFAULT: native.mlp, UP_FIRST: up_first, ROUTED: lora_mlp, SEGMENTED: segment_mlp}
 
 
 def sha(text):
@@ -48,7 +50,9 @@ def generate(model, name, rows=None):
     target = "torch-" + model.device.type
     require(target in ("torch-cpu", "torch-cuda"), "unsupported packed target")
     require(model.lora == (name == ROUTED), "incompatible parameter binding")
-    symbol = "lora_mlp" if model.lora else "mlp"
+    images = model.contract == model_ir.IMAGE_ENTRY
+    require(images == (name == SEGMENTED), "incompatible image binding")
+    symbol = "segment_mlp" if images else "lora_mlp" if model.lora else "mlp"
     with ir.Context():
         program = ir.Module.parse(model.text)
         decl = ir.SymbolTable(program.operation)[symbol]
@@ -63,6 +67,8 @@ def generate(model, name, rows=None):
 
 
 def catalog(model, rows=frozenset({1, 2, 3, 4})):
+    if model.contract == model_ir.IMAGE_ENTRY:
+        return Registry(generate(model, SEGMENTED, frozenset({1})))
     if model.lora:
         return Registry(generate(model, ROUTED))
     return Registry(generate(model, DEFAULT), generate(model, UP_FIRST, rows))
@@ -81,7 +87,11 @@ def build(model, choice, rows):
     require(choice == generate(model, choice.id, choice.rows), "unapproved implementation source or ABI")
     with ir.Context(), ir.Location.unknown():
         program = ir.Module.parse(model.text)
-        verify_model(model.c, program, lora=model.lora)
+        if model.contract == model_ir.IMAGE_ENTRY:
+            program.operation.verify()
+            require(str(program) == model_ir.program(model.c, packed=True, images=True), "image entry wiring")
+        else:
+            verify_model(model.c, program, lora=model.lora)
         table = ir.SymbolTable(program.operation)
         req = Request(choice.contract, SITE, choice.symbol, rows, choice.target)
         require(choice.mismatch(req) is None, "unsupported binding domain")

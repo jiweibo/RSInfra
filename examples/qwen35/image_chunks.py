@@ -213,6 +213,7 @@ class ChunkStore(Store):
         super().__init__(model)
         self._groups = groups
         self._saved = {}
+        self.frozen, self.retired, self._epochs = set(), set(), {}
 
     def _check_progress(self, cursor):
         require(cursor.binding == self.model.binding, "stale prefix")
@@ -224,7 +225,8 @@ class ChunkStore(Store):
         require(
             type(seq) is str and seq and seq not in self._current and not self._poisoned, "invalid sequence"
         )
-        view = ImageView(seq, cursor=Progress(self.model.binding))
+        require(seq not in self.retired, "retired source")
+        view = ImageView(seq, epoch=self._epochs.get(seq, 1), cursor=Progress(self.model.binding))
         values = self._empty
         if checkpoint is not None:
             require(checkpoint in self._saved, "unknown prefix")
@@ -252,6 +254,11 @@ class ChunkStore(Store):
         require(view.seq not in self._busy, "in-flight owner")
         self.synchronize()
         del self._current[view.seq]
+        self._epochs[view.seq] = view.epoch + 1
+
+    def cancel(self, view):
+        require(view.seq not in self.frozen, "frozen writer")
+        return super().cancel(view)
 
     def _live(self):
         return (*self._current.values(), *self._saved.values())

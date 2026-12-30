@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import partial
 from time import perf_counter_ns
 
+import model_ir
 import native
 import torch
 from executor import lower
@@ -28,7 +29,7 @@ def dispatch(site, ticket):
 class Recipe:
     """Bind the prepare/submit chains. No device call may skip its immediate producer."""
 
-    def __init__(self, bridges, text=None):
+    def __init__(self, bridges, text=None, *, image=False):
         self.text = (MLIR / "cuda-plan.mlir").read_text() if text is None else text
         self.digest = sha(self.text)
         prepare = ("allocate", "warm", "capture", "seal")
@@ -41,7 +42,12 @@ class Recipe:
             module.operation.verify()
             table = ir.SymbolTable(module.operation)
             attrs = table["prepare"].attributes
-            for attr, high in [("capacity", 64), ("warmup", 16), ("page_rows", 64)]:
+            if image:
+                require("rsi.model" in attrs and attrs["rsi.model"].value == model_ir.IMAGE_ENTRY,
+                        "image graph ABI")
+            else:
+                require("rsi.model" not in attrs, "unexpected graph model")
+            for attr, high in [("capacity", 128 if image else 64), ("warmup", 16), ("page_rows", 64)]:
                 value = attrs["rsi." + attr]
                 require(str(value.type) == "i64" and 1 <= value.value <= high, "invalid " + attr)
                 setattr(self, attr, value.value)
@@ -117,10 +123,22 @@ class Image:
         self.pool = db.pool
         self.ids = torch.zeros(1, dtype=torch.int64, device=device)
         self.position = torch.zeros_like(self.ids)
+        self.extra = ()
+        if model.contract == model_ir.IMAGE_ENTRY:
+            # The captured @extend still has @inject and @mrope. Only the causal
+            # position indexes K/V. The three rotary coordinates have their own storage.
+            self.extra = (
+                self.ids.new_zeros((3, 1)),
+                self.ids.new_empty((0,)),
+                model.weights[0].new_empty((0, model.c.hidden_size)),
+            )
         self.rows = torch.zeros(self.capacity, dtype=torch.int64, device=device)
         self.segments = torch.tensor([0, 1], dtype=torch.int32, device="cpu")
         self.readout = torch.zeros(1, dtype=torch.int32, device=device)
-        self.splits = torch.tensor([0, 0], dtype=torch.int64, device="cpu")
+        # The host branch in mix is fixed at capture. Every admitted replay has a
+        # positive past. The changing attention length comes from stage and bridge.
+        require(self.view.length > 0, "decode graph requires history")
+        self.splits = torch.tensor([0, self.view.length], dtype=torch.int64, device="cpu")
         self.fixed = {i: torch.zeros_like(t) for i, t in enumerate(db._empty) if i not in db.kv}
         self.params = db.parameters((self.view,)) if model.lora else ()
         self.weights = model.weights
@@ -165,6 +183,7 @@ class Image:
             self.segments,
             self.readout,
             self.splits,
+            *self.extra,
             *self.weights,
             *(state[i] for i in range(len(state))),
             *self.params,
@@ -215,6 +234,7 @@ class Image:
             self.pool,
             self.ids,
             self.position,
+            *self.extra,
             self.rows,
             self.readout,
             *self.fixed.values(),
@@ -247,9 +267,13 @@ class Image:
             and tuple(map(stamp, self.direct())) == self.addresses
         )
 
-    def stage(self, view, tokens, positions, state):
+    def stage(self, view, tokens, positions, state, extra=()):
         db = self.db
         db._check_view(view)
+        require(len(extra) == len(self.extra), "wrong graph frame arity")
+        if self.extra:
+            db.check_inputs(view, tokens, positions, *extra)
+            self.extra[0].copy_(extra[0])
         table = db.describe(view)
         require(
             len({n for n, _ in table}) == len(table) == (view.length + db.page_rows - 1) // db.page_rows,
@@ -257,6 +281,7 @@ class Image:
         )
         self.valid = view.length + 1
         require(1 < self.valid <= self.capacity, "graph capacity")
+        self.splits[1] = view.length
         ids = [table[i // db.page_rows][0] * db.page_rows + i % db.page_rows for i in range(view.length)]
         ids.extend([ids[0]] * (self.capacity - view.length))
         self.rows.copy_(torch.tensor(ids, device=self.model.device, dtype=torch.int64))
@@ -283,10 +308,13 @@ class Launch:
         db = image.db
         require(view.seq in db._busy and image.ready and image.stable(), "unleased or moved graph")
         args = self.inputs
-        start = 5 + len(image.weights)
+        end = 5 + len(image.extra)
+        start = end + len(image.weights)
         if image.model.lora:
             db.check_parameters((view,), *image.params)
-        self.trace["pages"] = image.stage(view, args[0], args[1], args[start : start + len(image.model.schema)])
+        self.trace["pages"] = image.stage(
+            view, args[0], args[1], args[start : start + len(image.model.schema)], args[5:end]
+        )
 
     def segment(self):
         i = self.trace["submitted"]
@@ -338,7 +366,7 @@ class CudaPlan(Plan):
 
     def __init__(self, engine, *, recipe=None, **options):
         super().__init__(engine, **options)
-        self.recipe = Recipe(self.bridges, recipe)
+        self.recipe = Recipe(self.bridges, recipe, image=self.image_cursor)
         self.image = self.active = self.fence = None
         self.generation = self.serial = 0
         self.preparation = None
@@ -400,6 +428,7 @@ class CudaPlan(Plan):
         require(self.image is None and self.engine._scope is None and not self.store._busy, "busy capture")
         require(self.supports_placement(view), "unsupported placement")
         require(self.store.layout[:2] == self.recipe.layout, "unsupported capture layout")
+        require(0 < view.length < self.recipe.capacity, "decode graph requires history and room")
         require(self._match(1) == self.selected, "implementation changed")
         if self.model.device.type != "cuda":
             return None

@@ -57,6 +57,8 @@ class CoreTests(unittest.TestCase):
                 'rsi.input = "tokens", rsi.weight = "unexpected"',
                 "one resource role",
             ),
+            ("%arg2, %arg4, %arg325", "%arg2, %arg1, %arg325", "wrong segment or history"),
+            ("%arg2, %arg4, %arg331", "%arg3, %arg4, %arg331", "wrong segment or history"),
             ("%arg331, %arg332", "%arg332, %arg331", "state provenance"),
             ("%3#1, %3#2, %9#1", "%9#1, %3#2, %3#1", "state provenance"),
             ('rsi.update = "replace"', 'rsi.update = "append"', "wrong state transition"),

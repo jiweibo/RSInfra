@@ -149,6 +149,11 @@ class Executor:
             self.params = tuple(weights[name] for name in slots)
             self.pack = lower(base, "pack_gate_up", self.adapters)
             self.dispatch[None] = lower(base, "extend", self.adapters), names
+            # The legacy batch-one entry has no past_splits operand. Bind a cold
+            # one-row fallback separately from the decode-only specializations.
+            cold = dict(self.adapters)
+            cold["torch.linear_attention"] = partial(native.delta, c, has_history=False)
+            self.cold = lower(base, "extend", cold), names
             self.bound[None] = str(base)
 
     def _empty(self):
@@ -200,7 +205,7 @@ class Executor:
                 raise ValueError("invalid context length")
             positions = torch.arange(state.length, state.length + rows, device=self.device)
             key = rows if not baseline and rows in self.dispatch else None
-            run, names = self.dispatch[key]
+            run, names = self.cold if rows == 1 and state.length == 0 else self.dispatch[key]
 
         def trace(site, args, result):
             if site in names:

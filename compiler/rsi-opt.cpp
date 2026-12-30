@@ -225,7 +225,7 @@ static LogicalResult verifyResources(func::FuncOp fn) {
   unsigned state = 0;
   bool routed = tag(fn, "rsi.contract") == "qwen35.packed_extend@2";
   bool neox = tag(fn, "rsi.contract") == "neox.packed_extend@1";
-  Value embedding, head, segments, selector, table, up;
+  Value embedding, head, segments, splits, selector, table, up;
   StringRef targetWeight = "model.language_model.layers.0.mlp.up_proj.weight";
   for (auto arg : fn.getArguments()) {
     unsigned i = arg.getArgNumber();
@@ -250,6 +250,8 @@ static LogicalResult verifyResources(func::FuncOp fn) {
       head = arg;
     if (input && name == "segments")
       segments = arg;
+    if (input && name == "past_splits")
+      splits = arg;
     if (input && name == "adapter_ids")
       selector = arg;
     if (weight && name == targetWeight)
@@ -268,6 +270,10 @@ static LogicalResult verifyResources(func::FuncOp fn) {
         use.getOperandNumber() != 3 + lane || result.getResultNumber() != 1 + lane ||
         result.getType() != arg.getType())
       return fn.emitError("state provenance mismatch for ") << name;
+    // The per-sequence GDN branch and attention reads depend on the exact
+    // segment and history boundaries. Positions and readouts have matching types.
+    if (!segments || !splits || call.getOperand(1) != segments || call.getOperand(2) != splits)
+      return fn.emitError("wrong segment or history source for ") << name;
     auto target = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
     StringRef kind = target ? tag(target, "rsi.contract") : StringRef();
     bool append = kind == (neox ? "neox.packed.attention@1" : "qwen35.packed.full_attention@1");
@@ -420,17 +426,21 @@ static LogicalResult verifyStreams(func::FuncOp fn) {
 // There is no SSA edge between processes. Each local index names a message
 // whose bytes, generation and grant are independently checked by the recipient.
 static LogicalResult verifyTransfer(func::FuncOp fn) {
+  bool image = tag(fn, "rsi.wire") == "qwen35.image@1";
   if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 ||
       fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex() ||
-      !fn.getResultTypes()[0].isIndex() || tag(fn, "rsi.wire") != "qwen35.logical@1")
+      !fn.getResultTypes()[0].isIndex() || (!image && tag(fn, "rsi.wire") != "qwen35.logical@1"))
     return fn.emitError("invalid transfer entry");
-  auto layout = [&](StringRef width, StringRef banks) {
+  auto layout = [&](StringRef width, StringRef banks, bool contiguous = false) {
     auto rows = fn->getAttrOfType<IntegerAttr>(width);
     auto order = tag(fn, banks);
-    return rows && rows.getType().isInteger(64) && rows.getInt() >= 1 &&
-           rows.getInt() <= 64 && (order == "kv" || order == "vk");
+    if (!rows || !rows.getType().isInteger(64))
+      return false;
+    if (contiguous)
+      return rows.getInt() == 0 && order == "contiguous";
+    return rows.getInt() >= 1 && rows.getInt() <= 64 && (order == "kv" || order == "vk");
   };
-  if (!layout("rsi.prefill_rows", "rsi.prefill_order") ||
+  if (!layout("rsi.prefill_rows", "rsi.prefill_order", image) ||
       !layout("rsi.decode_rows", "rsi.decode_order"))
     return fn.emitError("invalid transfer layout");
   const StringRef sites[] = {"freeze", "prepare", "grant", "install", "retire"};
@@ -446,6 +456,11 @@ static LogicalResult verifyTransfer(func::FuncOp fn) {
         tag(call, "rsi.site") != sites[i] || tag(call, "rsi.effect") != effects[i] ||
         tag(call, "rsi.placement") != (i % 2 ? "decode" : "prefill"))
       return fn.emitError("invalid transfer dependency at ") << sites[i];
+    auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+    if (!decl || !decl.isExternal() || !decl->hasAttr("rsi.native") ||
+        tag(decl, "rsi.impl") != ("pd." + sites[i]).str() ||
+        tag(decl, "rsi.contract") != ("transfer." + sites[i] + "@1").str())
+      return fn.emitError("invalid transfer import at ") << sites[i];
     message = call.getResult(0);
   }
   auto ret = dyn_cast<func::ReturnOp>(&*it);
@@ -495,7 +510,9 @@ static LogicalResult verifyGraph(func::FuncOp fn, bool prepare) {
       return value && value.getType().isInteger(64) && value.getInt() >= 1 && value.getInt() <= upper;
     };
     auto order = tag(fn, "rsi.bank_order");
-    if (!bounded("rsi.capacity", 64) || !bounded("rsi.warmup", 16) ||
+    bool image = tag(fn, "rsi.model") == "qwen35.image_extend@1";
+    if ((!image && fn->hasAttr("rsi.model")) || !bounded("rsi.capacity", image ? 128 : 64) ||
+        !bounded("rsi.warmup", 16) ||
         !bounded("rsi.page_rows", 64) || (order != "kv" && order != "vk"))
       return fn.emitError("invalid graph layout or warmup");
   }
@@ -706,6 +723,15 @@ static LogicalResult verifyImageEntry(func::FuncOp fn) {
     if (site == "image_injection") inject = call;
     if (site == "image_positions") rope = call;
     if (site == "decoder.layers[0].input_norm") first = call;
+    if (site.ends_with(".mlp")) {
+      auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+      if (!decl || !decl.isExternal() || call.getNumOperands() != 5 ||
+          call.getOperand(4) != fn.getArgument(2) ||
+          tag(decl, "rsi.contract") != "qwen35.packed.segment_mlp@1" ||
+          tag(decl, "rsi.impl") != "torch.segment_mlp" ||
+          (decl->hasAttr("rsi.selected_site") && tag(decl, "rsi.selected_site") != site))
+        return call.emitOpError("invalid image MLP binding or segment source");
+    }
   }
   if (!embed || embed.getNumResults() != 1 || !embed.getResult(0).hasOneUse() ||
       !inject || inject.getCallee() != "inject" || inject.getNumOperands() != 3 ||
@@ -859,8 +885,17 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     if (!fn.isExternal() || !fn->hasAttr("rsi.native") || !rows ||
         tag(fn, "rsi.selected_site").empty() || tag(fn, "rsi.impl").empty() ||
         tag(fn, "rsi.target").empty() || tag(fn, "rsi.artifact").size() != 64 ||
-        (contract != "qwen35.packed.mlp@1" && contract != "qwen35.packed.lora_mlp@1"))
+        (contract != "qwen35.packed.mlp@1" && contract != "qwen35.packed.lora_mlp@1" &&
+         contract != "qwen35.packed.segment_mlp@1"))
       return fn.emitError("incomplete packed binding");
+    if (contract == "qwen35.packed.segment_mlp@1") {
+      auto type = fn.getFunctionType();
+      if (rows.size() != 1 || rows[0] != 1 || type.getNumInputs() != 5 ||
+          type.getNumResults() != 1 || type.getInput(0) != type.getResult(0) ||
+          tag(fn, "rsi.impl") != "torch.segment_mlp" ||
+          tag(fn, "rsi.selected_site") != "decoder.layers[0].mlp")
+        return fn.emitError("invalid single-row image binding");
+    }
     int64_t last = 0;
     for (int64_t row : rows.asArrayRef()) {
       if (row <= last || row >= (int64_t{1} << 31))

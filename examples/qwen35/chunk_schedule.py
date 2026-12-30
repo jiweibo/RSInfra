@@ -75,6 +75,7 @@ class Chunks:
 
     def _admit(self, view):
         self.store._check_view(view)
+        require(view.seq not in self.store.frozen, "frozen writer")
         require(
             not self.running and all(r.view.seq != view.seq for r in self._waiting),
             "busy or duplicate request",

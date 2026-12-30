@@ -47,6 +47,8 @@ def canonical(value):
 class Route:
     """Verify the fixed protocol, then resolve calls by their MLIR placement and SSA inputs."""
 
+    wire = WIRE
+
     def __init__(self, text=None):
         self.text = (MLIR / "transfer.mlir").read_text() if text is None else text
         self.endpoints = None
@@ -58,7 +60,7 @@ class Route:
             attrs = fn.attributes
             require(
                 attrs["rsi.contract"].value == "state.transfer@1"
-                and attrs["rsi.wire"].value == WIRE
+                and attrs["rsi.wire"].value == self.wire
                 and str(fn.type) == "(index) -> index"
                 and len(fn.body.blocks) == 1,
                 "invalid transfer ABI",
@@ -67,9 +69,10 @@ class Route:
             for role in ("prefill", "decode"):
                 rows = attrs[f"rsi.{role}_rows"]
                 order = attrs[f"rsi.{role}_order"].value
-                require(
-                    str(rows.type) == "i64" and 1 <= rows.value <= 64 and order in ("kv", "vk"), "layout"
-                )
+                valid = 1 <= rows.value <= 64 and order in ("kv", "vk")
+                if self.wire == "qwen35.image@1" and role == "prefill":
+                    valid = rows.value == 0 and order == "contiguous"
+                require(str(rows.type) == "i64" and valid, "layout")
                 self.layouts[role] = (rows.value, order)
             *ops, ret = fn.entry_block.operations
             ticket = fn.arguments[0]
@@ -122,7 +125,7 @@ def storage(layout):
         return str(module)
 
 
-class PlacedStore(AdapterStore):
+class Placement:
     """Local allocation and write fences. One logical sequence name per handoff lifetime."""
 
     def __init__(self, model, pages, route, role):
@@ -142,6 +145,12 @@ class PlacedStore(AdapterStore):
         super().validate_layout()
         pool, address = self._allocation
         require(self.pool is pool and pool.data_ptr() == address, "placement pool changed")
+
+
+class PlacedStore(Placement, AdapterStore):
+    def __init__(self, model, pages, route, role):
+        require(route.wire == WIRE, "wrong text protocol")
+        super().__init__(model, pages, route, role)
 
     def open(self, seq, **options):
         require(
@@ -242,17 +251,26 @@ class Sender:
         require(self.db.role == "prefill", "wrong source placement")
         self.phase = "idle"
 
+    def _history(self, seq):
+        s = self.s
+        require(not s.scheduler.running and not s.scheduler.waiting and s.pending is None, "queued work")
+        h = s.current(seq)
+        check_history(h, s.model)
+        self.adapter = self.db.adapter(h.view)
+        return h
+
+    def _binding(self):
+        require(self.db.adapter(self.history.view) is self.adapter, "stale source adapter")
+        return identity(self.s, self.adapter, self.peer)
+
     def freeze(self, seq):
         db, s = self.db, self.s
         if self.phase in ("frozen", "granted") and seq == self.history.view.seq:
             return self.packet
-        require(self.phase == "idle" and seq not in db._busy and s.pending is None, "busy source")
-        require(not s.scheduler.running and not s.scheduler.waiting, "queued work")
-        h = self.history = s.current(seq)
-        check_history(h, s.model)
-        self.adapter = db.adapter(h.view)
+        require(self.phase == "idle" and seq not in db._busy, "busy source")
+        h = self.history = self._history(seq)
         self.permit = secrets.token_bytes(32)
-        self.binding = identity(s, self.adapter, self.peer)
+        self.binding = self._binding()
         db._busy.add(seq)
         db.frozen.add(seq)
         try:
@@ -274,8 +292,7 @@ class Sender:
         require(
             self.s.current(seq) is self.history
             and seq in self.db.frozen
-            and self.db.adapter(self.history.view) is self.adapter
-            and identity(self.s, self.adapter, self.peer) == self.binding,
+            and self._binding() == self.binding,
             "stale source",
         )
         self.phase = "granted"
@@ -365,25 +382,10 @@ class Receiver:
             db._ref(pages, -1)
             raise
 
-    def prepare(self, packet):
-        db = self.db
-        meta, tensors = unpack(packet)
-        key = packet[:32]
-        if key in db.inbox:
-            require(db.inbox[key] is not None, "cancelled transfer")
-            require(db.inbox[key].adapter is self.adapter, "adapter mismatch on retry")
-            require(db.inbox[key].binding["executors"] == [self.peer, db.instance], "foreign retry")
-            return b"READY" + key
-        binding = identity(self.s, self.adapter, self.peer)
-        require(
-            type(meta) is dict
-            and set(meta) == {"identity", "history", "grant"}
-            and canonical(meta["identity"]) == canonical(binding)
-            and type(meta["grant"]) is str
-            and len(meta["grant"]) == 64,
-            "incompatible placement, model, numeric policy or adapter",
-        )
-        h = meta["history"]
+    def _binding(self):
+        return identity(self.s, self.adapter, self.peer)
+
+    def _history(self, h):
         require(
             type(h) is dict
             and set(h) == {"view", "tokens", "cuts", "prediction"}
@@ -395,7 +397,29 @@ class Receiver:
         )
         view = View(**h["view"])
         history = History(view, tuple(h["tokens"]), tuple(h["cuts"]), h["prediction"])
-        check_history(history, db.model)
+        check_history(history, self.db.model)
+        return history
+
+    def prepare(self, packet):
+        db = self.db
+        meta, tensors = unpack(packet)
+        key = packet[:32]
+        if key in db.inbox:
+            require(db.inbox[key] is not None, "cancelled transfer")
+            require(db.inbox[key].adapter is self.adapter, "adapter mismatch on retry")
+            require(db.inbox[key].binding["executors"] == [self.peer, db.instance], "foreign retry")
+            return b"READY" + key
+        binding = self._binding()
+        require(
+            type(meta) is dict
+            and set(meta) == {"identity", "history", "grant"}
+            and canonical(meta["identity"]) == canonical(binding)
+            and type(meta["grant"]) is str
+            and len(meta["grant"]) == 64,
+            "incompatible placement, model, numeric policy or adapter",
+        )
+        history = self._history(meta["history"])
+        view = history.view
         seq = view.seq
         require(
             seq not in db._current
@@ -448,7 +472,7 @@ class Receiver:
             and seq in db.reserved
             and seq not in db._current
             and seq not in self.s.ledger
-            and item.binding == identity(self.s, self.adapter, self.peer)
+            and item.binding == self._binding()
             and all(db.refs[db._validate(p)] == 1 for p in item.image.table),
             "stale destination",
         )
@@ -477,7 +501,7 @@ class Receiver:
         h = self.s.current(old.seq)
         require(
             item.adapter is self.adapter
-            and item.binding == identity(self.s, self.adapter, self.peer)
+            and item.binding == self._binding()
             and h.view.epoch == old.epoch + 1
             and h.view.version == old.version
             and self.db.adapter(h.view) is item.adapter

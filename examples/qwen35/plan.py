@@ -6,7 +6,7 @@ from functools import partial
 from engine_ir import Engine
 from framework import Registry, Request
 from iree.compiler import ir
-from packed_binding import CATALOG, DEFAULT, ROUTED, build, catalog
+from packed_binding import CATALOG, DEFAULT, ROUTED, SEGMENTED, build, catalog
 from packed_model import require
 from rules import LIMIT, Rules
 
@@ -99,9 +99,11 @@ def bind_plan(text, model, registry: Registry | None = None):
         ]
         require(len(matches) == 1 and matches[0].attributes["callee"].value == symbol, "unknown model site")
         decl = symbols[symbol]
+        image = model.contract == "qwen35.image_extend@1"
         require(
             decl.attributes["rsi.contract"].value == contract
-            and decl.attributes["rsi.impl"].value == (ROUTED if model.lora else DEFAULT)
+            and decl.attributes["rsi.impl"].value == (SEGMENTED if image else ROUTED if model.lora else DEFAULT)
+            and image == (impl == SEGMENTED)
             and model.lora == (impl == ROUTED)
             and impl in CATALOG,
             "model binding mismatch",
@@ -128,9 +130,12 @@ class Capture:
 class Plan:
     """Guard a reusable trace, then run the actual Engine exactly once without a retry handler."""
 
+    image_cursor = False
+
     def __init__(self, engine, *, text=None, registry=None):
         if isinstance(engine, Engine):
-            require(engine.model.contract != "qwen35.image_extend@1", "image plan unsupported")
+            require((engine.model.contract == "qwen35.image_extend@1") == self.image_cursor,
+                    "image plan unsupported")
         require(isinstance(engine, Engine) and hasattr(engine.store, "pool"), "expected paged Engine")
         self.engine, self.model, self.store = engine, engine.model, engine.store
         if self.model.lora:
@@ -199,7 +204,7 @@ class Plan:
         return (self.store.pool.data_ptr(), *(w.data_ptr() for w in self.model.weights))
 
     def capture_trace(self, table_base, workspace_base, *, generation=1, ready=True):
-        require(not self.model.lora, "dynamic parameter capture unsupported")
+        require(not self.model.lora and not self.image_cursor, "dynamic parameter capture unsupported")
         require(not self.store._busy and not self.engine._scope, "capture while in flight")
         require(
             all(type(v) is int and 0 < v <= LIMIT for v in (table_base, workspace_base, generation))

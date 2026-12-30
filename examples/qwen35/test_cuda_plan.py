@@ -8,9 +8,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import native
 import torch
 from cuda_plan import CudaPlan, Image, Launch, Recipe
+from decode_graph import DecodeSession
 from engine_ir import Engine, Work
+from executor import Executor
 from lora import TARGET, AdapterStore, fixture
 from packed_binding import UP_FIRST
 from packed_model import PackedModel
@@ -123,6 +126,44 @@ class StaticTests(unittest.TestCase):
             equal_slots(visible, db.snapshot(db.view(name)))
         self.assertNotEqual(pages[0], pages[1])
         self.assertNotEqual(pages[0], pages[2])
+
+    @torch.inference_mode()
+    def test_legacy_empty_prefix_has_no_decode_replay(self):
+        runner = Executor(*tiny())
+        ids = torch.tensor([[32]])
+        with patch.object(torch.cuda, "current_stream", return_value=None), patch.object(
+            native, "recurrent", wraps=native.recurrent
+        ) as update:
+            session = DecodeSession(runner, buckets=(16,))
+            session.begin(runner.empty)
+            scores = session.step(ids)
+            update.assert_not_called()
+            self.assertEqual(dict(session.counts), {"fallback_prefill": 1})
+            self.assertFalse(session.ready)
+            _, state = runner.extend(ids)
+            runner.extend(ids, state)
+            self.assertEqual(update.call_count, 18)
+            self.assertEqual(scores.shape, (1, 1, runner.c.vocab_size))
+
+    @torch.inference_mode()
+    def test_no_cold_graph_and_reordered_history(self):
+        db, p = self.db, self.plan
+        b, cold = db.open("B"), db.open("cold")
+        p.step([Work(b, (32, 13))], [1])
+        with self.assertRaisesRegex(ValueError, "history"):
+            p.prepare(cold)
+        self.assertEqual(p.admit([Work(cold, (32,))], (0,), None), "shape-or-capacity")
+        with patch.object(native, "recurrent", wraps=native.recurrent) as update:
+            p.step([Work(db.view(key), (32,)) for key in ("B", "cold", "A")], (0, 1, 2))
+        self.assertEqual(p.engine.history[-1]["frame"]["past_splits"], (0, 2, 2, 5))
+        self.assertEqual((update.call_count, p.traces[-1]["submitted"]), (36, 0))
+        separate = Engine(self.model)
+        for name, prior in [("cold", ()), ("A", (2, 3, 4)), ("B", (32, 13))]:
+            first = separate.store.open(name)
+            if prior:
+                separate.step([Work(first, prior)], [len(prior) - 1])
+            separate.step([Work(separate.store.view(name), (32,))], [0])
+            equal_slots(db.snapshot(db.view(name)), separate.store.snapshot(separate.store.view(name)))
 
     def test_shape_layout_capacity_and_stale_plan(self):
         p, db = self.plan, self.db

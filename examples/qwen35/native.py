@@ -46,8 +46,8 @@ def attention(
     if slot is None:
         k, v = torch.cat((past_k, k), 2), torch.cat((past_v, v), 2)
     else:
-        # Only the private single-row decode plan borrows mutable storage. The
-        # device index is also the RoPE position, so it changes on every replay.
+        # Only the private single-row decode plan borrows mutable storage.
+        # This is the causal row, independent of the supplied rotary phase.
         k = past_k.index_copy_(2, slot, k)
         v = past_v.index_copy_(2, slot, v)
     context = core(q, k, v).transpose(1, 2)
@@ -134,9 +134,14 @@ def output_delta(c, x, value, wz, scale, wo):
     return F.linear(mixed.flatten(2), wo)
 
 
-def delta(c, x, history, state, wqkv, kernel, wz, wa, wb, log_rate, bias, scale, wo, *, prefill=chunked):
+def delta(
+    c, x, history, state, wqkv, kernel, wz, wa, wb, log_rate, bias, scale, wo,
+    *, prefill=chunked, has_history=True,
+):
     q, k, v, beta, log_decay, history = project_delta(c, x, history, wqkv, kernel, wa, wb, log_rate, bias)
-    update = recurrent if x.size(1) == 1 else prefill
+    # HF uses the chunk rule for a cold one-row prefill. The two accumulation
+    # orders can round differently even when all incoming state is zero.
+    update = recurrent if has_history and x.size(1) == 1 else prefill
     value, state = update(q, k, v, beta, log_decay, state)
     return output_delta(c, x, value, wz, scale, wo), history, state
 

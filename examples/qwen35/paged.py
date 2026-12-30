@@ -32,8 +32,13 @@ class Image:
 class PagedStore(Store):
     """One page number addresses all declared K/V banks. Storage is fixed at binding."""
 
+    image_cursor = False
+
     def __init__(self, model, pages, *, text=None):
-        require(model.contract != "qwen35.image_extend@1", "image cursor requires a compatible store")
+        require(
+            (model.contract == "qwen35.image_extend@1") == self.image_cursor,
+            "image cursor requires a compatible store",
+        )
         super().__init__(model)
         self.rules = Rules("storage.mlir", STORAGE, text=text)
         self.page_rows = self.rules.page_rows()
