@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 import model_input
 import model_ir
+import state_boundary as boundary
 import numpy as np
 import torch
 from engine_ir import Engine, Work
@@ -492,6 +493,10 @@ class ImageStore(Store):
                 require(old.cursor == key and old.length == len(key.tokens), "incomplete prefix")
                 check_slots(self.model.c, self.model.device, values, 1, old.length)
                 view = replace(view, cursor=key, length=old.length)
+                identity = (self.model.binding,)
+                boundary.image(old, identity).check(
+                    self.slots, old.length, expected=boundary.image(view, identity), ready=not self._poisoned
+                )
         self._current[seq] = (view, values)
         return view
 
@@ -509,6 +514,8 @@ class ImageStore(Store):
     def remember(self, view):
         values = self._values(view)
         require(view.length > 0 and view.cursor.cuts == (view.length,), "only complete initial prefixes")
+        check_slots(self.model.c, self.model.device, values, 1, view.length)
+        boundary.image(view, (self.model.binding,)).check(self.slots, view.length, ready=not self._poisoned)
         if len(self._prefixes) == 4 and view.cursor not in self._prefixes:
             self._prefixes.pop(next(iter(self._prefixes)))
         self._prefixes[view.cursor] = (view, values)

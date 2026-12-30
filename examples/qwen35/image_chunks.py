@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass, replace
 from itertools import pairwise
 
+import state_boundary as boundary
 import torch
 from engine_ir import Engine, Work
 from image_model import (
@@ -228,6 +229,8 @@ class ChunkStore(Store):
             source, values = self._saved[checkpoint]
             check_slots(self.model.c, self.model.device, values, 1, source.length)
             self._check_progress(source.cursor)
+            actual = boundary.image(source, (self.model.binding,))
+            actual.check(self.slots, source.length, expected=checkpoint.checkpoint, ready=not self._poisoned)
             view = replace(view, length=source.length, cursor=source.cursor)
         self._current[seq] = (view, values)
         return view
@@ -236,7 +239,10 @@ class ChunkStore(Store):
         values = self._values(view)
         require(view.length and not self._busy, "empty or in-flight prefix")
         self._check_progress(view.cursor)
-        ticket = object()
+        check_slots(self.model.c, self.model.device, values, 1, view.length)
+        saved = boundary.image(view, (self.model.binding,))
+        saved.check(self.slots, view.length, ready=not self._poisoned)
+        ticket = boundary.Pin(saved)
         self._saved[ticket] = (view, values)
         return ticket
 
