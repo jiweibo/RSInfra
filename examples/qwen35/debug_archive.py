@@ -203,6 +203,7 @@ def check_history(index, rows, maximum, allowed, recipe, image):
             published = seq in row["published"]
             advance = count if published else 0
             cursor[seq] = (epoch, length + advance, version + int(published), rotary + advance)
+        require(row["host_returns"][:2] == ["pack", "acquire"], "model call before acquisition")
         graph = row["backend"] == "cuda-graph"
         fits = bool(
             recipe and size == 1 and frame["readouts"] == [0] and 0 < views[0]["length"] < recipe.capacity
@@ -212,7 +213,8 @@ def check_history(index, rows, maximum, allowed, recipe, image):
                 fits and row["generation"] >= capture and type(row["waited"]) is bool,
                 "invalid replay shape, capture or completion",
             )
-            capture = row["generation"]
+            # CudaPlan.step invalidates the image on abort. Re-entry needs a new capture.
+            capture = row["generation"] + int(row["abort"])
             if not row["waited"]:
                 require(
                     row["host_returns"] == ["pack", "acquire"] and not row["private_returns"],
@@ -377,14 +379,19 @@ def media_trace(root, index, rows):
         previous = current
 
     # verify_media_transfer.decode brackets exactly i=1,2, after the first formal step.
-    windows = [3, 4]
+    return {**windows(root, rows, [3, 4]), "encodes": target["encodes"]}
+
+
+def windows(root, rows, indices):
+    """Join the aggregate only after the parent protocol has identified the exact steps."""
     observed = record(root / "observed.json")
-    counts = [rows[i]["replays"] for i in windows]
+    counts = [rows[i]["replays"] for i in indices]
+    require(all(rows[i]["waited"] and not rows[i]["abort"] for i in indices), "incomplete window")
     kernels = observed["kernels_per_launch"]
     launches = csv_count(root / "stats_cuda_api_sum.csv", "Name", "cudaGraphLaunch", "Num Calls")
     spans = csv_count(root / "stats_nvtx_pushpop_sum.csv", "Range", ":rsi.image.submit", "Instances")
     require(
-        spans == len(windows)
+        spans == len(indices) == 2
         and launches == sum(counts) == len(kernels)
         and all(number(k, 1) for k in kernels)
         and kernels[: counts[0]] == kernels[counts[0] :]
@@ -405,15 +412,15 @@ def media_trace(root, index, rows):
         "inconsistent Nsight windows or activity counts",
     )
     return {
-        "windows": windows,
+        "windows": indices,
         "kernels": [kernels[: counts[0]], kernels[counts[0] :]],
         "nodes": observed["distinct_nodes"],
-        "encodes": target["encodes"],
     }
 
 
 def project(root, *, trace=False, example=False):
     """Copy only the fields the viewer consumes. Never embed the enclosing bridge or profiler files."""
+    require(not root.is_symlink(), "linked input directory")
     index, files, rows, info, shape = load(root / "lowering" if trace else root)
     profile = media_trace(root, index, rows) if trace else None
     labels = {}
