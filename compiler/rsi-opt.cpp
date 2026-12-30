@@ -1129,8 +1129,114 @@ static LogicalResult verifyMediaRound(func::FuncOp fn) {
   return success();
 }
 
+// Resume has three independent results. Query rows advance both cursors, but
+// only a separate memory retains feature bytes beyond the complete prompt.
+static LogicalResult verifyResume(func::FuncOp fn) {
+  auto index = [](Type t) { return t.isIndex(); };
+  if (fn.getName() != "resume" || tag(fn, "rsi.contract") != "media.resume@1" ||
+      !fn.getBody().hasOneBlock() || fn.getNumArguments() != 5 || fn.getNumResults() != 3 ||
+      !llvm::all_of(fn.getArgumentTypes(), index) || !llvm::all_of(fn.getResultTypes(), index))
+    return fn.emitError("invalid media resume ABI");
+  for (Operation &op : fn.front())
+    if (!isa<arith::ConstantOp, arith::CmpIOp, arith::AddIOp, arith::SelectOp, func::ReturnOp>(op))
+      return op.emitError("unexpected media resume effect");
+  auto ret = dyn_cast<func::ReturnOp>(fn.front().getTerminator());
+  if (!ret)
+    return fn.emitError("missing media resume coordinates");
+  auto a = fn.getArguments();
+  for (unsigned i = 0; i < 2; ++i) {
+    auto add = ret.getOperand(i).getDefiningOp<arith::AddIOp>();
+    if (!add || !((add.getLhs() == a[i] && add.getRhs() == a[4]) ||
+                  (add.getLhs() == a[4] && add.getRhs() == a[i])))
+      return fn.emitError("wrong media resume coordinates");
+  }
+  auto bytes = ret.getOperand(2).getDefiningOp<arith::SelectOp>();
+  if (!bytes || bytes.getTrueValue() != a[3] || !matchPattern(bytes.getFalseValue(), m_Zero()))
+    return fn.emitError("wrong retained memory");
+  auto keep = bytes.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!keep || keep.getPredicate() != arith::CmpIPredicate::ne || keep.getLhs() != a[2] ||
+      !matchPattern(keep.getRhs(), m_Zero()))
+    return fn.emitError("wrong memory condition");
+  return success();
+}
+
+// RFC 0031. Pure selection over a host-proven intersection. No handle is an operand.
+static LogicalResult verifyRecovery(func::FuncOp fn) {
+  if (fn.getName() != "recover" || tag(fn, "rsi.contract") != "state.recover@1" ||
+      !fn.getBody().hasOneBlock() || fn.getNumArguments() != 8 || fn.getNumResults() != 3)
+    return fn.emitError("invalid recovery ABI");
+  for (auto [i, t] : llvm::enumerate(fn.getArgumentTypes()))
+    if (i < 4 ? !t.isIndex() : !t.isSignlessInteger(1))
+      return fn.emitError("invalid recovery ABI");
+  for (auto [i, t] : llvm::enumerate(fn.getResultTypes()))
+    if (i == 2 ? !t.isIndex() : !t.isSignlessInteger(1))
+      return fn.emitError("invalid recovery ABI");
+  for (Operation &op : fn.front())
+    if (!isa<arith::ConstantOp, arith::CmpIOp, arith::AndIOp, arith::OrIOp,
+             arith::XOrIOp, arith::SelectOp, func::ReturnOp>(op))
+      return op.emitError("unexpected recovery effect");
+  auto ret = dyn_cast<func::ReturnOp>(fn.front().getTerminator());
+  if (!ret)
+    return fn.emitError("missing recovery decision");
+  auto a = fn.getArguments();
+  auto end = ret.getOperand(2).getDefiningOp<arith::SelectOp>();
+  if (!end || end.getTrueValue() != a[1] || end.getFalseValue() != a[0])
+    return fn.emitError("wrong recovery endpoint");
+  auto ok = end.getCondition().getDefiningOp<arith::OrIOp>();
+  if (!ok || ok.getLhs() != ret.getOperand(0) || ok.getRhs() != ret.getOperand(1))
+    return fn.emitError("missing recovery decision");
+
+  // Classify leaves, independent of the association of conjunctions. An unrecognized
+  // leaf cannot substitute for an identity, completion, readout or endpoint check.
+  enum { Same = 1, Ready = 2, Forward = 4, Left = 8, Right = 16, Row = 32,
+         More = 64, Allowed = 128, Missing = 256 };
+  constexpr unsigned live = Same | Ready | Forward, covered = Left | Right | Row;
+  auto terms = [&](Value root, Value &negated) -> unsigned {
+    SmallVector<Value> todo{root};
+    llvm::SmallDenseSet<Value> seen;
+    unsigned mask = 0;
+    while (!todo.empty()) {
+      Value v = todo.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (auto both = v.getDefiningOp<arith::AndIOp>()) {
+        todo.push_back(both.getLhs());
+        todo.push_back(both.getRhs());
+      } else if (auto neg = v.getDefiningOp<arith::XOrIOp>()) {
+        if (negated || !matchPattern(neg.getRhs(), m_One()))
+          return 0;
+        negated = neg.getLhs();
+        mask |= Missing;
+      } else if (auto cmp = v.getDefiningOp<arith::CmpIOp>()) {
+        using P = arith::CmpIPredicate;
+        auto matches = [&](P pred, unsigned i, unsigned j) {
+          return cmp.getPredicate() == pred && cmp.getLhs() == a[i] && cmp.getRhs() == a[j];
+        };
+        if (matches(P::ule, 0, 1)) mask |= Forward;
+        else if (matches(P::ule, 2, 1)) mask |= Left;
+        else if (matches(P::ule, 1, 3)) mask |= Right;
+        else if (matches(P::ult, 0, 1)) mask |= More;
+        else return 0;
+      } else if (v == a[4]) mask |= Same;
+      else if (v == a[5]) mask |= Ready;
+      else if (v == a[6]) mask |= Row;
+      else if (v == a[7]) mask |= Allowed;
+      else return 0;
+    }
+    return mask;
+  };
+  Value negated;
+  if (terms(ret.getOperand(0), negated) != (live | covered) ||
+      terms(ret.getOperand(1), negated) != (live | Missing | More | Allowed) ||
+      !negated || terms(negated, negated) != covered)
+    return fn.emitError("incomplete recovery guard");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
+  if (contract.starts_with("state.recover@") || fn.getName() == "recover")
+    return verifyRecovery(fn);
   if (contract == "resource.access@1" || fn->hasAttr("rsi.resources"))
     return verifyAccess(fn);
   if (contract.starts_with("resource.") || fn.getName() == "borrow") {
@@ -1180,8 +1286,13 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     return failure();
   if (contract == "spec.round@1" && failed(verifyRound(fn)))
     return failure();
-  if (contract == "state.transfer@1" && failed(verifyTransfer(fn)))
-    return failure();
+  if (contract.starts_with("media.resume@") || fn.getName() == "resume")
+    return verifyResume(fn);
+  if (contract.starts_with("state.transfer@") || fn.getName() == "handoff" || fn->hasAttr("rsi.wire")) {
+    if (contract != "state.transfer@1" || fn.getName() != "handoff")
+      return fn.emitError("invalid transfer entry");
+    return verifyTransfer(fn);
+  }
   if (contract == "engine.streams@1" && failed(verifyStreams(fn)))
     return failure();
   if (contract == "plan.step@1" && (failed(verifyEvents(fn)) || failed(verifyScratch(fn))))

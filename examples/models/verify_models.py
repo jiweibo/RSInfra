@@ -97,6 +97,44 @@ def dense(path, device, out):
                 "hf_layers": list(calls),
             }
         steps.append({"trace": trace, "checks": checks})
+    # Continue a committed pure-KV checkpoint in an independent owner. The original
+    # five packed steps above remain the baseline and have their own call count.
+    packed_calls = model.calls
+    parent = store.view("A")
+    saved = store.snapshot(parent)
+    prefix = store.checkpoint(parent)
+    child = store.open("branch", branch=parent)
+    require(store.checkpoint(child) == prefix and child.version == 0, "branch lineage")
+    ids = (next_id["A"],)
+    result = engine.step([Work(child, ids)], [0])["branch"]
+    ref = reference(torch.tensor([ids], device=device), past_key_values=past["A"], use_cache=True)
+    live = store.view("branch")
+    current = store.checkpoint(live)
+    require(
+        current.tokens == prefix.tokens + ids
+        and current.cuts == prefix.cuts + (1,)
+        and current.position == (parent.length + 1,)
+        and live.version == 1,
+        "branch history",
+    )
+    require(
+        store.view("A") is parent
+        and all(torch.equal(x, y) for x, y in zip(store.snapshot(parent), saved, strict=True)),
+        "branch changed parent",
+    )
+    expected = [
+        t[0].transpose(0, 1) for layer in ref.past_key_values.layers for t in (layer.keys, layer.values)
+    ]
+    branch = {
+        "calls": model.calls - packed_calls,
+        "cuts": current.cuts,
+        "position": current.position,
+        "input": ids,
+        "prediction": result.argmax().item(),
+        "logits_max_abs": compare(result, ref.logits[0]),
+        "slot_max_abs": [compare(x, y) for x, y in zip(store.snapshot(live), expected, strict=True)],
+    }
+    require(branch["prediction"] == ref.logits.argmax().item(), "branch prediction")
     for hook in hooks:
         hook.remove()
     for name, text in (("neox", model.text), ("step", engine.text), ("stage", stage_module(model.c))):
@@ -107,8 +145,9 @@ def dense(path, device, out):
         "files": FILES,
         "program": model.digest,
         "weights": len(model.weights),
-        "calls": model.calls,
+        "calls": packed_calls,
         "steps": steps,
+        "branch": branch,
     }
 
 

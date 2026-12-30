@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import pairwise
 
+import state_boundary as boundary
 import torch
 from executor import lower
 from hf_import import REVISION
@@ -17,6 +18,7 @@ from paged import Image
 from prefix_spec import History
 from rules import MLIR
 from safetensors.torch import load, save
+from state_boundary import names as slot_names
 from state_ir import View
 
 WIRE = "qwen35.logical@1"
@@ -179,7 +181,8 @@ class PlacedStore(Placement, AdapterStore):
 
 def identity(session, adapter, peer):
     db, model = session.store, session.model
-    session.plan.validate()
+    # A changed global precision must not relabel history computed under the prior binding.
+    session.identity()
     require(type(peer) is str and len(peer) == 32 and peer != db.instance, "invalid peer")
     db._weight(adapter)
     require(
@@ -198,14 +201,21 @@ def identity(session, adapter, peer):
         "bound": session.plan.bound.digest,
         "position": "text.zero-based.causal",
         "state": "qwen35.stage@1",
-        "numeric": [NUMERIC, "segmented-rms@1", "bf16-gdn-fp32", torch.get_float32_matmul_precision()],
+        "numeric": [NUMERIC, "segmented-rms@1", "bf16-gdn-fp32", session.precision],
         "backend": [model.device.type, torch.__version__],
         "sampling": "greedy.first-index.source@1",
     }
 
 
-def slot_names(model):
-    return tuple(slot.name for slot in model.schema)
+def checkpoint(binding, history):
+    # Route and endpoint incarnations fence GRANT, but do not identify a logical prefix.
+    semantic = {k: v for k, v in binding.items() if k not in ("route", "layouts", "executors")}
+    identity = (canonical(semantic),)
+    if binding["wire"] == WIRE:
+        return boundary.text(history, identity)
+    require(binding["wire"] == "qwen35.image@1", "unknown state wire")
+    require(getattr(history.view.cursor, "pending", None) is None, "partial image transfer")
+    return boundary.image(history.view, identity, history.prediction)
 
 
 def check_history(h, model):
@@ -276,6 +286,9 @@ class Sender:
         try:
             values = db.snapshot(h.view)
             db.synchronize()
+            check_slots(s.model.c, s.model.device, values, 1, h.view.length)
+            self.saved = checkpoint(self.binding, h)
+            self.saved.check(db.slots, h.view.length, ready=not db._poisoned, need_prediction=True)
             tensors = {k: t.cpu().contiguous() for k, t in zip(slot_names(s.model), values, strict=True)}
             header = {"identity": self.binding, "history": asdict(h), "grant": digest(self.permit).hex()}
             self.packet = pack(header, tensors)
@@ -290,10 +303,15 @@ class Sender:
         require(self.phase in ("frozen", "granted") and ready == b"READY" + self.key, "invalid ready")
         seq = self.history.view.seq
         require(
-            self.s.current(seq) is self.history
-            and seq in self.db.frozen
-            and self._binding() == self.binding,
+            self.s.current(seq) is self.history and seq in self.db.frozen and self._binding() == self.binding,
             "stale source",
+        )
+        checkpoint(self.binding, self.history).check(
+            self.db.slots,
+            self.history.view.length,
+            expected=self.saved,
+            ready=not self.db._poisoned,
+            need_prediction=True,
         )
         self.phase = "granted"
         return b"GRANT" + self.key + self.permit
@@ -328,6 +346,8 @@ class Sender:
 @dataclass
 class Incoming:
     history: History
+    saved: boundary.Boundary
+    origin: View
     adapter: object
     binding: dict
     proof: str
@@ -435,10 +455,12 @@ class Receiver:
         check_slots(db.model.c, torch.device("cpu"), values, 1, view.length)
         require(all(torch.isfinite(t).all().item() for t in values), "nonfinite state")
         checksum = content_digest(values)
+        saved = checkpoint(binding, history)
+        saved.check(db.slots, view.length, ready=not db._poisoned, need_prediction=True)
         image = self._restore(values, view.length, checksum)
         db.reserved.add(seq)
         db._readers[key] = self.adapter
-        db.inbox[key] = Incoming(history, self.adapter, binding, meta["grant"], checksum, image)
+        db.inbox[key] = Incoming(history, saved, view, self.adapter, binding, meta["grant"], checksum, image)
         return b"READY" + key
 
     def abort(self, message):
@@ -467,7 +489,8 @@ class Receiver:
         old = item.history.view
         seq = old.seq
         require(
-            key in db._readers
+            old is item.origin
+            and key in db._readers
             and db._readers[key] is self.adapter
             and seq in db.reserved
             and seq not in db._current
@@ -478,6 +501,13 @@ class Receiver:
         )
         # A grant may arrive long after READY. Revalidate the physical bytes at publication.
         self._verify_image(item.image, old.length, item.checksum)
+        checkpoint(item.binding, item.history).check(
+            db.slots,
+            old.length,
+            expected=item.saved,
+            ready=db._complete_image(item.image, old.length),
+            need_prediction=True,
+        )
         # Single host owner. All fallible validation and device work precede visibility.
         view = replace(old, epoch=old.epoch + 1)
         history = replace(item.history, view=view)
@@ -496,7 +526,7 @@ class Receiver:
         require(type(ack) is bytes and len(ack) == 35 and ack.startswith(b"ACK"), "invalid ack")
         item = self.db.inbox.get(ack[3:])
         require(item is not None and item.published and not item.claimed, "missing or claimed output")
-        old = item.history.view
+        old = item.origin
         require(old.seq in self.s.ledger, "cancelled output")
         h = self.s.current(old.seq)
         require(
@@ -507,6 +537,13 @@ class Receiver:
             and self.db.adapter(h.view) is item.adapter
             and h.prediction == item.history.prediction,
             "stale output",
+        )
+        checkpoint(item.binding, h).check(
+            self.db.slots,
+            h.view.length,
+            expected=item.saved,
+            ready=not self.db._poisoned,
+            need_prediction=True,
         )
         item.claimed = True
         return h.prediction

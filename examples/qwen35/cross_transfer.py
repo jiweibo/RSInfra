@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass, replace
 
+import state_boundary as boundary
 import torch
 from cross_attention import Block, CrossAttention
 from media import Grid, Source, fingerprint
@@ -20,29 +21,50 @@ class Memory:
     epoch: int
 
 
+def check_memory(cross, spec, kv, *, same):
+    # Cross attention has no decoder state. Only the query cursor and the immutable
+    # memory with its visibility windows are live. Never add memory rows to length.
+    require(
+        type(spec.version) is type(spec.epoch) is type(spec.length) is int
+        and 0 < spec.version <= spec.length
+        and 0 < spec.epoch < 2**63 - 1,
+        "invalid query boundary",
+    )
+    extent = cross.entry.measure(cross.layout, spec.length, spec.source.media)
+    require(
+        kv.shape == (extent.memory, 4) and kv.dtype == torch.float32 and kv.nbytes == extent.feature_bytes,
+        "invalid memory format",
+    )
+    schema = tuple(f.name for f in cross.entry.inputs if f.name == "read_only_memory")
+    exact, _, _ = boundary.resolve(
+        schema,
+        boundary.terminal(schema, spec.length),
+        0,
+        spec.length,
+        same=same,
+        ready=torch.isfinite(kv).all().item(),
+        readout=True,
+    )
+    require(exact, "wrong memory, visibility or history")
+    return extent
+
+
 def export(cross, view):
     owner, source = cross._lookup(view)
     spec = Memory(source, view.windows, view.length, view.version, view.epoch)
     with cross.features.read(owner, source, view.memory) as kv:
+        check_memory(cross, spec, kv, same=view.memory.source == source)
         return spec, pack(asdict(spec), {"memory": kv.cpu().contiguous()})
 
 
 def restore(route, budget, cross, expected, packet):
     """The destination already knows the authorized memory and query boundary."""
     header, payload = unpack(packet)
-    require(
-        canonical(header) == canonical(asdict(expected)) and set(payload) == {"memory"},
-        "wrong memory, visibility or history",
-    )
-    require(0 < expected.version <= expected.length and expected.epoch > 0, "invalid query boundary")
-    media = expected.source.media
-    extent = cross.entry.measure(cross.layout, expected.length, media)
-    n, _, size = route.resume(extent, 0)
+    require(set(payload) == {"memory"}, "wrong memory, visibility or history")
     kv = payload["memory"]
-    require(
-        kv.shape == (extent.memory, 4) and kv.dtype == torch.float32 and kv.nbytes == size,
-        "invalid memory format",
-    )
+    extent = check_memory(cross, expected, kv, same=canonical(header) == canonical(asdict(expected)))
+    media = expected.source.media
+    n, _, size = route.resume(extent, 0)
     require(
         not budget.shortages(cross_usage(cross) + Cost(feature_bytes=size), budget.limit),
         "cross memory capacity exceeded",
