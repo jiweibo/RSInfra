@@ -1,5 +1,7 @@
 # RSInfra：可持续自优化的推理引擎
 
+[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0029 · Model IR 与多模态输入](docs/model-input.md)从同一批 64 行特征出发，说明模型怎样区分 71 行注入和 7 行查询，以及如何检查输入和真实 SSA 消费者。
+
 **第一次读 IR**　同一批请求算了四行、读出两行，为什么只提交三行？从 [5 分钟导读](docs/ir-guide.md)开始，再用 [15 分钟在 CPU 上跟跑](docs/ir-walkthrough.md)，无需下载模型。沿[源码导航](docs/ir-walkthrough.md#源码导航)追到提交点后，读 [#19 的体系复审](docs/ir-system-review.md)，了解哪些条件会让状态、历史和输出不一致。
 
 [RFC 0028 · 图文请求的跨进程续接](docs/media-transfer.md) 追踪一条从第 34 行分支的请求，解释为什么另一进程要在 KV 第 71 行写入、从三轴位置 15 继续。先跑[无权重算例](examples/qwen35/media_transfer_demo.py)，再看[真实组合验证](examples/qwen35/verify_media_transfer.py)如何检查交接写权、目标执行计划及独立视觉记忆。
