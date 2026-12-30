@@ -228,9 +228,12 @@ class Batch:
         self.store._check_view(view)
         require(type(keep_until) is int and view.length < keep_until <= end, "outside lease")
         require(keep_until == end, "missing GDN checkpoint, discard and replay accepted inputs")
-        updated = replace(view, version=view.version + 1, length=end)
+        updated = self.advance(view, end)
         self.store._current[view.seq] = (updated, values)
         return updated
+
+    def advance(self, view, end):
+        return replace(view, version=view.version + 1, length=end)
 
 
 if __name__ == "__main__":

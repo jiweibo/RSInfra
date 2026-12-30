@@ -44,6 +44,9 @@ class Frame:
 
     def validate(self, c):
         validate_tokens(c, self.tokens)
+        self.validate_layout(c)
+
+    def validate_layout(self, c):
         t = len(self.tokens)
         for name in model_ir.FRAME[1:]:
             values = getattr(self, name)
@@ -292,6 +295,9 @@ class PackedEntry:
     def check_identity(self):
         require(self.identity() == self._identity, "stale model or weight generation")
 
+    def extra_inputs(self, frame):
+        return ()
+
     @torch.inference_mode()
     def extend(self, frame, states, *, trace=None, execute=None, parameters=()):
         self.check_identity()
@@ -304,6 +310,7 @@ class PackedEntry:
 
             check_inputs(*parameters, batch, self.c, self.device)
         # Segment metadata remains on the host. No device-to-host index readback.
+        extra = self.extra_inputs(frame)
         self.calls += 1
         scores, *pending = (self._execute if execute is None else execute)(
             torch.tensor(frame.tokens, dtype=torch.int64, device=self.device),
@@ -311,6 +318,7 @@ class PackedEntry:
             torch.tensor(frame.segments, dtype=torch.int32, device="cpu"),
             torch.tensor(frame.readouts, dtype=torch.int32, device=self.device),
             torch.tensor(frame.past_splits, dtype=torch.int64, device="cpu"),
+            *extra,
             *self.weights,
             *states,
             *parameters,

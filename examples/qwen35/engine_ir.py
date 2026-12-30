@@ -28,7 +28,7 @@ class Work:
     ticket: acceptance.Ticket | None = None
 
 
-def verify_step(module, contract=model_ir.PACKED, scores_type=SCORES):
+def verify_step(module, contract=model_ir.PACKED, scores_type=SCORES, frame_type=FRAME):
     """Restrict tickets to their intended consumers before resolving any host imports."""
     module.operation.verify()
     table = ir.SymbolTable(module.operation)
@@ -71,17 +71,18 @@ def verify_step(module, contract=model_ir.PACKED, scores_type=SCORES):
         allowed = {"host." + name}
         if name == "finish":
             allowed.add("host.discard")
+        family = "image" if frame_type != FRAME and name != "stage" else "engine"
         require(
             fn.is_external
             and "rsi.native" in fn.attributes
-            and fn.attributes["rsi.contract"].value == f"engine.{name}@{2 if device else 1}"
+            and fn.attributes["rsi.contract"].value == f"{family}.{name}@{2 if device else 1}"
             and fn.attributes["rsi.impl"].value in allowed,
             f"invalid host import {name}",
         )
         return list(op.results)
 
     work, rows = step.arguments
-    (frame,) = check("pack", [work, rows], [FRAME])
+    (frame,) = check("pack", [work, rows], [frame_type])
     event = ["index"] if streams else []
     lease, *read = check("acquire", [work, frame], ["index", *event], "read.view")
     scores, writes, *done = check(
@@ -107,6 +108,8 @@ def verify_step(module, contract=model_ir.PACKED, scores_type=SCORES):
 class Engine:
     """One compiled step and one immutable model binding. One host step at a time."""
 
+    frame_type = FRAME
+
     def __init__(self, model, program=None, *, store=None):
         self.model = model
         self.store = Store(model) if store is None else store
@@ -117,6 +120,10 @@ class Engine:
         scores = f"tensor<?x?x{model.score_type}>"
         if program is None:
             program = PROGRAM.read_text().replace(model_ir.PACKED, model.contract).replace(SCORES, scores)
+            if self.frame_type != FRAME:
+                program = program.replace("tuple<!ids, !ids, !rows, !rows, !ids>", self.frame_type)
+                for name in ("pack", "acquire", "invoke", "finish"):
+                    program = program.replace(f"engine.{name}@1", f"image.{name}@1")
         self.text = program
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {
@@ -129,7 +136,7 @@ class Engine:
         }
         with ir.Context():
             module = ir.Module.parse(self.text)
-            lanes = verify_step(module, model.contract, scores)
+            lanes = verify_step(module, model.contract, scores, self.frame_type)
             if lanes:
                 from streams import StreamStep
 
@@ -153,15 +160,14 @@ class Engine:
         views = [item.view for item in self._objects[work]]
         return self._put(self._scope.enter_context(self.store.acquire(views, frame)))
 
+    def _trace(self, site, inputs, result):
+        value = result[0] if isinstance(result, tuple) else result
+        self._record["sites"].append((site, tuple(inputs[0].shape), tuple(value.shape)))
+
     def _invoke(self, frame, lease):
         batch = self._objects[lease]
         require(batch.frame is frame, "wrong frame for lease")
-
-        def trace(site, inputs, result):
-            value = result[0] if isinstance(result, tuple) else result
-            self._record["sites"].append((site, tuple(inputs[0].shape), tuple(value.shape)))
-
-        scores, pending = batch.extend(trace=trace, execute=self._bound)
+        scores, pending = batch.extend(trace=self._trace, execute=self._bound)
         return scores, self._put((batch, pending))
 
     def _stage(self, writes):

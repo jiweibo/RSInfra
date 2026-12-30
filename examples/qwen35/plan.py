@@ -129,6 +129,8 @@ class Plan:
     """Guard a reusable trace, then run the actual Engine exactly once without a retry handler."""
 
     def __init__(self, engine, *, text=None, registry=None):
+        if isinstance(engine, Engine):
+            require(engine.model.contract != "qwen35.image_extend@1", "image plan unsupported")
         require(isinstance(engine, Engine) and hasattr(engine.store, "pool"), "expected paged Engine")
         self.engine, self.model, self.store = engine, engine.model, engine.store
         if self.model.lora:
