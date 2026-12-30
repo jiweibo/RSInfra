@@ -28,6 +28,7 @@ def tensor(*shape, dtype="bf16"):
 
 PACKED = "qwen35.packed_extend@1"
 LORA = "qwen35.packed_extend@2"
+IMAGE_ENTRY = "qwen35.image_extend@1"
 UP_WEIGHT = "layers.0.mlp.up_proj.weight"
 FRAME = ("tokens", "positions", "segments", "readouts", "past_splits")
 
@@ -101,10 +102,12 @@ def signatures(c):
     }
 
 
-def program(c, *, packed=False, lora=False):
+def program(c, *, packed=False, lora=False, images=False):
     """One layer builder for the legacy single request and packed tensor ABIs."""
     if lora and not packed:
         raise ValueError("dynamic parameters require a packed frame")
+    if images and (not packed or lora):
+        raise ValueError("images require the packed base-weight entry")
     weights = specs(c)
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.create()
@@ -116,6 +119,8 @@ def program(c, *, packed=False, lora=False):
         trig = ty("?", c.rotary_dim)
         i64, i32 = ty("?", dtype="i64"), ty("?", dtype="i32")
         frame = [i64, i64, i32, i32, i64] if packed else [ty(1, "?", dtype="i64"), i64]
+        if images:
+            frame.extend((ty(3, "?", dtype="i64"), i64, hidden))
         slots = schema(c)
         states = [ir.Type.parse(slot.type(packed)) for slot in slots]
         params = [ty(*shape) for shape in weights.values()]
@@ -134,10 +139,14 @@ def program(c, *, packed=False, lora=False):
                 merged = ConcatOp(packed_type, 0, list(pack.arguments))
                 func.ReturnOp([merged.result])
         tags = [{"rsi.input": ir.StringAttr.get(n)} for n in FRAME] if packed else [{}, {}]
+        if images:
+            tags += [{"rsi.input": ir.StringAttr.get(n)} for n in ("axes", "image_rows", "features")]
         tags += [{"rsi.weight": ir.StringAttr.get(PREFIX + k)} for k in weights]
         state_tags = [{"rsi.state": ir.StringAttr.get(slot.name)} for slot in slots]
         if packed:
-            entry.attributes["rsi.contract"] = ir.StringAttr.get(LORA if lora else PACKED)
+            entry.attributes["rsi.contract"] = ir.StringAttr.get(
+                IMAGE_ENTRY if images else LORA if lora else PACKED
+            )
             entry.attributes["rsi.config"] = packed_config(c)
             results = [ir.DictAttr.get({})]
             for tag, slot in zip(state_tags, slots, strict=True):
@@ -175,11 +184,15 @@ def program(c, *, packed=False, lora=False):
             bounds = [args[2], args[4]] if packed else []
             embedding = w["embed_tokens.weight"]
             (x,) = call("embed", "embedding", [args[0], embedding], [hidden])
-            rotary = call("rope", "text_positions", [args[1]], [trig, trig])
+            if images:
+                (x,) = call("inject", "image_injection", [x, args[6], args[7]], [hidden])
+                rotary = call("mrope", "image_positions", [args[5]], [trig, trig])
+            else:
+                rotary = call("rope", "text_positions", [args[1]], [trig, trig])
 
             def rms(site, x, scale):
-                operands = [x, scale, args[2]] if lora else [x, scale]
-                return call("segment_rms" if lora else "rms", site, operands, [hidden])[0]
+                operands = [x, scale, args[2]] if lora or images else [x, scale]
+                return call("segment_rms" if lora or images else "rms", site, operands, [hidden])[0]
 
             updated = []
             for i, kind in enumerate(c.layer_types):
@@ -201,11 +214,17 @@ def program(c, *, packed=False, lora=False):
                 residual = arith.AddFOp(x, out).result
                 norm = rms(site + "post_norm", residual, layer["post_attention_layernorm.weight"])
                 mlp_weights = [layer[f"mlp.{name}_proj.weight"] for name in ("gate", "up", "down")]
-                routed = lora and i == 0
+                symbol = "mlp" if packed else f"mlp_{i}"
+                if images:
+                    symbol = "segment_mlp"
+                    mlp_weights.append(args[2])
+                elif lora and i == 0:
+                    symbol = "lora_mlp"
+                    mlp_weights.extend((args[2], args[-2], args[-1]))
                 (change,) = call(
-                    "lora_mlp" if routed else "mlp" if packed else f"mlp_{i}",
+                    symbol,
                     site + "mlp",
-                    [norm, *mlp_weights, *([args[2], args[-2], args[-1]] if routed else [])],
+                    [norm, *mlp_weights],
                     [hidden],
                     None if packed else MLP,
                 )

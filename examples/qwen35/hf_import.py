@@ -50,7 +50,7 @@ def config(raw):
     ):
         raise ValueError("expected unquantized Qwen3.5 with a tied output head")
     c = SimpleNamespace(**text)
-    c.blocked_tokens = (248053, 248054, 248056, 248057)
+    c.blocked_tokens = (248053, 248054, 248055, 248056, 248057)
     c.kv_dtype = "bf16"
     if len(c.layer_types) != c.num_hidden_layers or c.full_attention_interval < 1:
         raise ValueError("inconsistent layer count/interval")
