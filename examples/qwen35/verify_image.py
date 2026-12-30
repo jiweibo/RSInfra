@@ -92,6 +92,7 @@ def run(root, processor_path, device, out):
         "B": ["A", blue, "The main color is"],
         "T": ["Color?"],
         "M": ["A", red, "B", wide, "Color?"],
+        "R": ["Z", red, "The main color is"],
     }
     requests = {}
     inputs = {}
@@ -225,7 +226,7 @@ def run(root, processor_path, device, out):
         records.append({"execution": trace, "checks": checks, "encodes": delta})
         return scores
 
-    roots = step(("B", "T", "M", "A"), True)
+    roots = step(("B", "T", "M", "A", "R"), True)
     a, b = db.view("A"), db.view("B")
     changes = difference(roots["A"][0], roots["B"][0])
     changes["greedy"] = [next_ids[key] for key in ("A", "B")]

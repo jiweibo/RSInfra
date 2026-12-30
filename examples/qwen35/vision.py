@@ -106,7 +106,7 @@ def load_vision(root, processor, device):
 
 
 def program(v):
-    """One unpadded image per invocation. All layer order, residuals and parameters are explicit SSA."""
+    """One ordered image group per request. All layer order, residuals and parameters are explicit SSA."""
     params = specs(v)
     with ir.Context(), ir.Location.unknown():
 
@@ -119,7 +119,7 @@ def program(v):
         trig = ty("?", v.hidden_size // v.num_heads, dtype="f32")
         inputs = [
             ty("?", v.width, dtype="f32"),
-            ty(3, dtype="i64"),
+            ty("?", 3, dtype="i64"),
             *(ty(*shape) for shape in params.values()),
         ]
         tag = ir.StringAttr.get
@@ -162,7 +162,7 @@ def program(v):
                 (change,) = call(
                     "vision_attention",
                     p + "attn",
-                    [x, cos, sin, *pair(p + "norm1"), *pair(p + "attn.qkv"), *pair(p + "attn.proj")],
+                    [x, cos, sin, grid, *pair(p + "norm1"), *pair(p + "attn.qkv"), *pair(p + "attn.proj")],
                     [hidden],
                 )
                 x = arith.AddFOp(x, change).result
@@ -184,11 +184,10 @@ def program(v):
         return str(module)
 
 
-def patch(v, pixels, grid, kernel, bias, table):
+def positions(v, h, w, table):
     # Coordinates in the same merge-block order as the flattened processor output.
-    _, h, w = grid.tolist()
     m = v.spatial_merge_size
-    dev = pixels.device
+    dev = table.device
     order = torch.arange(h * w, device=dev).reshape(h // m, m, w // m, m).transpose(1, 2).reshape(-1)
     y, x = order // w, order % w
     side = math.isqrt(v.num_position_embeddings)
@@ -201,12 +200,17 @@ def patch(v, pixels, grid, kernel, bias, table):
         for dc, dx in enumerate((1 - db, db)):
             at = (row + dr).clamp_max(side - 1) * side + (col + dc).clamp_max(side - 1)
             corners.append(table[at] * (dy * dx)[:, None])
-    pos = torch.stack(corners).sum(0).to(kernel.dtype)
+    return torch.stack(corners), torch.stack((y, x), 1)
+
+
+def patch(v, pixels, grid, kernel, bias, table):
+    corners, coords = zip(*(positions(v, h, w, table) for _, h, w in grid.tolist()), strict=True)
+    pos = torch.cat(corners, 1).sum(0).to(kernel.dtype)
     data = pixels.to(kernel.dtype).view(-1, *kernel.shape[1:])
     hidden = F.conv3d(data, kernel, bias, stride=kernel.shape[2:]).flatten(1) + pos
     half = v.hidden_size // v.num_heads // 2
     inv = 1 / (10000.0 ** (torch.arange(0, half, 2, dtype=torch.float32) / half))
-    angle = (torch.stack((y, x), 1)[..., None] * inv.to(dev)).flatten(1).repeat(1, 2)
+    angle = (torch.cat(coords)[..., None] * inv.to(pixels.device)).flatten(1).repeat(1, 2)
     return hidden, angle.cos(), angle.sin()
 
 
@@ -214,16 +218,21 @@ def norm(x, weight, bias):
     return F.layer_norm(x, (x.size(-1),), weight, bias, eps=1e-6)
 
 
-def attention(v, x, cos, sin, scale, shift, qkv, bias, out, offset):
+def attention(v, x, cos, sin, grid, scale, shift, qkv, bias, out, offset):
     def rotate(t):
         a, b = t.float().chunk(2, dim=-1)
         return (t.float() * cos[:, None] + torch.cat((-b, a), -1) * sin[:, None]).to(t.dtype)
 
     proj = F.linear(norm(x, scale, shift), qkv, bias)
     q, k, value = proj.view(len(x), 3, v.num_heads, -1).unbind(1)
-    scores = rotate(q).transpose(0, 1) @ rotate(k).permute(1, 2, 0) * q.size(-1) ** -0.5
-    probs = scores.softmax(-1, dtype=torch.float32).to(x.dtype)
-    context = (probs @ value.transpose(0, 1)).transpose(0, 1).contiguous().view_as(x)
+    # Joint projections preserve the original reduction shapes. Attention stays image-local.
+    lengths = grid.prod(1).tolist()
+    pieces = []
+    for query, key, val in zip(*(t.split(lengths) for t in (rotate(q), rotate(k), value)), strict=True):
+        scores = query.transpose(0, 1) @ key.permute(1, 2, 0) * q.size(-1) ** -0.5
+        probs = scores.softmax(-1, dtype=torch.float32).to(x.dtype)
+        pieces.append((probs @ val.transpose(0, 1)).transpose(0, 1))
+    context = torch.cat(pieces).reshape_as(x)
     return F.linear(context, out, offset)
 
 
@@ -267,17 +276,21 @@ class Encoder:
         return (self.v, self.run, tuple((id(w), w.data_ptr(), w._version) for w in self.weights))
 
     def __call__(self, pixels, grid):
+        require(type(grid) is tuple and grid, "empty image group")
+        patches = 0
+        for shape in grid:
+            require(
+                type(shape) is tuple and len(shape) == 3 and all(type(i) is int and i > 0 for i in shape),
+                "bad encoder grid",
+            )
+            t, h, w = shape
+            require(
+                t == 1 and h % 2 == w % 2 == 0 and h * w <= 65536 and self.v.spatial_merge_size == 2,
+                "unsupported grid or merge",
+            )
+            patches += h * w
         require(
-            type(grid) is tuple and len(grid) == 3 and all(type(i) is int and i > 0 for i in grid),
-            "bad encoder grid",
-        )
-        t, h, w = grid
-        require(
-            t == 1 and h % 2 == w % 2 == 0 and h * w <= 65536 and self.v.spatial_merge_size == 2,
-            "unsupported grid or merge",
-        )
-        require(
-            pixels.shape == (h * w, self.v.width)
+            pixels.shape == (patches, self.v.width)
             and pixels.is_contiguous()
             and pixels.dtype == torch.float32
             and pixels.device == self.weights[0].device,

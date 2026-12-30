@@ -132,7 +132,9 @@ class ImageTests(unittest.TestCase):
         a = self.db.view("A")
         self.assertEqual((a.cursor.next_position, len(a.cursor.spans)), (12, 2))
         self.db.remember(a)
-        self.assertEqual(self.model.encoder.calls, 2)
+        self.assertEqual(self.model.encoder.calls, 1)
+        self.e.step([(self.b, sample("B"))], [7])
+        self.assertEqual((self.model.encoder.calls, self.model.hits), (2, 0))
         for i, images in enumerate(((self.i, second), (second, self.i))):
             seq = str(i)
             attached = tuple(
@@ -220,7 +222,7 @@ class ImageTests(unittest.TestCase):
             torch.zeros(12, 1536),
         ):
             with self.assertRaisesRegex(ValueError, "patch tensor"):
-                self.model.encoder(pixels, (1, 4, 4))
+                self.model.encoder(pixels, ((1, 4, 4),))
         for bad in (x, torch.zeros(4, 32), torch.zeros(4, 31, dtype=torch.bfloat16)):
             with (
                 patch.object(Encoder, "__call__", return_value=bad),

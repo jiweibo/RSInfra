@@ -349,21 +349,23 @@ class ImageModel(PackedModel):
         super().check_identity()
         require(self.vision_identity() == self._vision_identity, "stale vision binding")
 
-    def _feature(self, picture):
-        s = picture.span
-        key = (self.binding, s.processor, s.grid, s.content)
+    def _feature(self, images):
+        # Multi-image GEMMs can round differently from isolated calls on the same device.
+        # A feature entry therefore covers the complete ordered group, independent of text.
+        spans = tuple(i.span for i in images)
+        key = (self.binding, tuple((s.processor, s.grid, s.content) for s in spans))
         if key in self._features:
             source, t, version = self._features[key]
             require(source == key and t._version == version, "stale or misplaced feature")
             self.hits += 1
             return t
-        pixels = torch.frombuffer(bytearray(picture.patches), dtype=torch.float32).view(
+        pixels = torch.frombuffer(bytearray(b"".join(i.patches for i in images)), dtype=torch.float32).view(
             -1, self.encoder.v.width
         )
         require(torch.isfinite(pixels).all().item(), "nonfinite patch")
-        raw = self.encoder(pixels.to(self.device), s.grid)
+        raw = self.encoder(pixels.to(self.device), tuple(s.grid for s in spans))
         require(
-            raw.shape == (s.end - s.start, self.c.hidden_size)
+            raw.shape == (sum(s.end - s.start for s in spans), self.c.hidden_size)
             and raw.dtype == torch.bfloat16
             and raw.device == self.device
             and torch.isfinite(raw).all().item(),
@@ -379,7 +381,7 @@ class ImageModel(PackedModel):
     def extra_inputs(self, frame):
         require(type(frame) is ImageFrame, "missing image metadata")
         frame.check(self)
-        parts = [self._feature(image) for item in frame.items for image in item.images]
+        parts = [self._feature(item.images) for item in frame.items if item.images]
         features = torch.cat(parts) if parts else self.weights[0].new_empty((0, self.c.hidden_size))
         return (
             torch.tensor(frame.axes, device=self.device, dtype=torch.long).T.contiguous(),
