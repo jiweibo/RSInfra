@@ -172,7 +172,7 @@ class Plan:
         self.bound = build(self.model, self.selected, rows)
         self._scratch = torch.empty(self.scratch_bytes, dtype=torch.uint8, device=self.model.device)
         self._base = (self._scratch, self._scratch.data_ptr())
-        self.writes = []
+        self.last_execution = None
         self.precision = torch.get_float32_matmul_precision()
         self.version = self._version()
         self.capture = None
@@ -312,10 +312,24 @@ class Plan:
             return "graph-layout"
         return "shape-or-capacity"
 
-    def _stage(self, *args):
-        return self.stage.execute(*args, trace=lambda site, *_: self.writes.append(site))
+    def _dispatch(self, trace, items, rows, decide, bound, workspace=None):
+        """Both backends enter this boundary once. Keep partial evidence on unwind."""
+        start = len(self.engine.history)
+        writes = []
+
+        def stage(*args):
+            return self.stage.execute(*args, trace=lambda site, *_: writes.append(site))
+
+        try:
+            return self.engine.step(
+                items, rows, decide=decide, _bound=bound, _workspace=workspace, _stage=stage
+            )
+        finally:
+            if len(self.engine.history) == start + 1:
+                self.last_execution = trace, self.engine.history[start], writes
 
     def step(self, work, readouts, *, decide=None, **guards):
+        self.last_execution = None
         work, readouts = tuple(work), tuple(readouts)
         require(work, "empty dispatch")
         t = sum(len(x.tokens) for x in work)
@@ -348,15 +362,9 @@ class Plan:
             return result
 
         workspace = self._reserve()
-        self.writes = []
         try:
-            output = self.engine.step(
-                work,
-                readouts,
-                decide=checked_decision,
-                _bound=partial(self.bound.execute, trace["returns"]),
-                _workspace=workspace,
-                _stage=self._stage,
+            output = self._dispatch(
+                trace, work, readouts, checked_decision, partial(self.bound.execute, trace["returns"]), workspace
             )
         except Exception:
             trace["events"].append("abort")

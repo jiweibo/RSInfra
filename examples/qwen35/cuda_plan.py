@@ -26,6 +26,20 @@ def dispatch(site, ticket):
     return ticket
 
 
+def decode_recipe(db, *, image_capacity=None):
+    """Specialize a local recipe. A page table or a capture never crosses a placement boundary."""
+    with ir.Context():
+        module = ir.Module.parse((MLIR / "cuda-plan.mlir").read_text())
+        attrs = ir.SymbolTable(module.operation)["prepare"].attributes
+        attrs["rsi.page_rows"] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), db.page_rows)
+        attrs["rsi.bank_order"] = ir.StringAttr.get(db.bank_order)
+        if image_capacity is not None:
+            attrs["rsi.model"] = ir.StringAttr.get(model_ir.IMAGE_ENTRY)
+            attrs["rsi.capacity"] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), image_capacity)
+        module.operation.verify()
+        return str(module)
+
+
 class Recipe:
     """Bind the prepare/submit chains. No device call may skip its immediate producer."""
 
@@ -504,6 +518,7 @@ class CudaPlan(Plan):
         return "graph"
 
     def step(self, work, readouts, *, decide=None, generation=None):
+        self.last_execution = None
         items, rows = tuple(work), tuple(readouts)
         mode = self.admit(items, rows, generation)
         if mode != "graph":
@@ -514,7 +529,6 @@ class CudaPlan(Plan):
                 if len(self.traces) > start:
                     self.traces[start].update(graph_guard=mode, submitted=0)
         self.store._check_pool()
-        self.writes = []
         image = self.image
         self.serial += 1
         trace = {
@@ -548,7 +562,7 @@ class CudaPlan(Plan):
             return result
 
         try:
-            out = self.engine.step(items, rows, decide=resolve, _bound=launch.invoke, _stage=self._stage)
+            out = self._dispatch(trace, items, rows, resolve, launch.invoke)
             trace["published"] = bool(out)
             return out
         except BaseException:
