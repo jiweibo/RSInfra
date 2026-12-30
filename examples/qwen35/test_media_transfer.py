@@ -18,7 +18,8 @@ from image_model import Prompt
 from image_plan import Decode, DecodeModel
 from media import Extent
 from media_budget import Budget, Cost, cross_usage
-from media_transfer import ImageReceiver, ImageRoute, ImageSender, Intent, Prefill
+from media_transfer import ImageReceiver, ImageRoute, ImageSender, Intent
+from media_transfer_demo import LIMIT, branch, exercise
 from rules import MLIR
 from test_core import verify
 from test_image import reduced, sample
@@ -27,10 +28,16 @@ from test_storage import equal_slots
 from transfer import Route, pack, unpack
 
 PROGRAM = (MLIR / "media-transfer.mlir").read_text()
-LIMIT = Cost(16, 256, 8, 192, 96)
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_demo_replay(self):
+        report = exercise()
+        self.assertEqual(report["encodes"], [1, 0])
+        self.assertEqual(report["restored"], (8, 6, 0))
+        self.assertEqual(report["submitted"], 0)
+        self.assertEqual(exercise(transform(PROGRAM)), report)
+
     def test_checked_resume_and_rebinding(self):
         for text in (PROGRAM, transform(PROGRAM)):
             route = ImageRoute(text)
@@ -90,23 +97,8 @@ class HandoffTests(unittest.TestCase):
 
     def setUp(self):
         self.route = ImageRoute()
-        self.p = Prefill(self.m, Budget(LIMIT, 4), self.route)
+        self.p, self.spec = branch(self.m, self.route)
         db = self.p.store
-        self.p.submit(db.open("cold"), sample("cold"))
-        self.p.tick()
-        db.close(db.view("cold"))
-        self.p.submit(db.open("A"), sample("A"), readouts=(3, 7))
-        free = Cost(0, 0, 4, 192, 96)
-        self.p.tick(available=free)
-        self.assertEqual(self.p.rounds[-1]["grants"][0][1], "hit")
-        self.spec = Intent.issue("B", sample("B"), (4, 8), version=1)
-        ticket = db.save(db.view("A"))
-        self.p.tick(available=free)
-        v = db.open("B", checkpoint=ticket)
-        db.forget(ticket)
-        self.p.resume(v)
-        self.p.tick(available=free)
-        self.p.evict(v.cursor.feature)
         self.old = db.view("B")
         self.before = db.snapshot(self.old)
         self.target(self.n)
