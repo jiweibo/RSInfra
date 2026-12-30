@@ -408,6 +408,17 @@ class ImageModel(PackedModel):
             )
             self.hits += 1
             return t
+        raw = self._encode(images)
+        with torch.inference_mode(False):
+            value = raw.clone()
+        if len(self._features) == 4:
+            self._features.pop(next(iter(self._features)))
+        self._features[key] = (key, value, value._version, fingerprint(value))
+        return value
+
+    def _encode(self, images):
+        """One ordered raw group. The caller owns cache admission and eviction."""
+        spans = tuple(i.span for i in images)
         pixels = torch.frombuffer(bytearray(b"".join(i.patches for i in images)), dtype=torch.float32).view(
             -1, self.encoder.v.width
         )
@@ -420,12 +431,7 @@ class ImageModel(PackedModel):
             and torch.isfinite(raw).all().item(),
             "bad vision result",
         )
-        with torch.inference_mode(False):
-            value = raw.clone()
-        if len(self._features) == 4:
-            self._features.pop(next(iter(self._features)))
-        self._features[key] = (key, value, value._version, fingerprint(value))
-        return value
+        return raw
 
     def extra_inputs(self, frame):
         require(type(frame) is ImageFrame, "missing image metadata")
