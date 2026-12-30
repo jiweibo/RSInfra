@@ -1,12 +1,13 @@
 """RFC 0009. Physical paged K/V with explicit gather/scatter and private GDN replacements."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 
 import resources
 import torch
 from packed_model import require
 from rules import LIMIT, Rules
+from state_boundary import Pin
 from state_ir import Batch, Store, View
 
 TRANSFER = "(memref<?xindex>, index, index, memref<?xbf16>, memref<?xbf16>) -> ()"
@@ -135,9 +136,10 @@ class PagedStore(Store):
         image = super()._values(view)
         return [(self._validate(p), p.generation) for p in image.table]
 
-    def pin(self, view):
+    def pin(self, view, *, checkpoint=None):
         image = super()._values(view)
-        token = object()
+        require(self._complete_image(image, view.length), "incomplete prefix")
+        token = Pin(checkpoint)
         self._ref(image.table, 1)
         self._pins[token] = (image, view.length)
         return token
@@ -147,7 +149,10 @@ class PagedStore(Store):
         if token not in self._pins:
             return False
         image, size = self._pins[token]
-        if size != length or len(image.fixed) != len(self.model.schema):
+        return size == length and self._complete_image(image, length)
+
+    def _complete_image(self, image, length):
+        if len(image.fixed) != len(self.model.schema):
             return False
         rows = (length + self.page_rows - 1) // self.page_rows
         if len(image.table) != rows or len({self._validate(p) for p in image.table}) != rows:
@@ -163,7 +168,19 @@ class PagedStore(Store):
                 and value.device == expected.device
             ):
                 return False
-        return True
+        return self.complete(length)
+
+    def _restore(self, view, pin):
+        # The Session checked the requested inputs and the effective parameter binding.
+        self._check_view(view)
+        require(not view.length and not view.version and view.seq not in self._busy, "busy restore target")
+        require(pin in self._pins and pin.checkpoint is not None, "unknown checkpoint")
+        image, length = self._pins[pin]
+        require(self.covers(pin, length), "incomplete checkpoint")
+        restored = replace(view, version=1, length=length)
+        self._ref(image.table, 1)
+        self._current[view.seq] = (restored, image)
+        return restored
 
     def unpin(self, token):
         require(token in self._pins, "stale reader")
@@ -179,8 +196,10 @@ class PagedStore(Store):
         if pin is not None:
             require(pin in self._pins, "stale reader")
             image, length = self._pins[pin]
+            require(self.covers(pin, length), "incomplete prefix")
         elif branch is not None:
             image, length = super()._values(branch), branch.length
+            require(self._complete_image(image, length), "incomplete branch")
         else:
             image, length = Image((), self._empty), 0
         self._ref(image.table, 1)
@@ -313,7 +332,8 @@ class PagedBatch(Batch):
             table = self._deltas[delta][2].table
             private = self.private[view]
             require(
-                table == previous.table[: view.length // st.page_rows] + private
+                st._complete_image(self._deltas[delta][2], keep_until)
+                and table == previous.table[: view.length // st.page_rows] + private
                 and id(private) not in st._writers
                 and all(st.refs[st._validate(p)] == 1 for p in private),
                 "unconfirmed private pages",

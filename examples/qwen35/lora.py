@@ -183,9 +183,15 @@ class AdapterStore(PagedStore):
         super()._check_view(view)
         self.adapter(view)
 
-    def pin(self, view):
+    def _restore(self, view, pin):
+        require(
+            pin in self._readers and self._readers[pin] is self.adapter(view), "incompatible prefix weights"
+        )
+        return super()._restore(view, pin)
+
+    def pin(self, view, *, checkpoint=None):
         handle = self.adapter(view)
-        pin = super().pin(view)
+        pin = super().pin(view, checkpoint=checkpoint)
         self._readers[pin] = handle
         return pin
 

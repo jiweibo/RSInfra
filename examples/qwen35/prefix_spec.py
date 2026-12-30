@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, replace
 
+import state_boundary as boundary
+import torch
 from acceptance import Proposal, Ticket
 from engine_ir import Work
 from packed_model import require, validate_tokens
@@ -33,14 +35,17 @@ class Session:
         self.history = self.engine.history
         self.rules = Rules("prefix-spec.mlir", SPEC, text=text)
         self.capacity = capacity
+        self.precision = torch.get_float32_matmul_precision()
         self.ledger = {}
         self.entries = {}
+        self._restored = {}
         self.scheduler = Scheduler(self)
         self.pending = self.ticket = None
         require(self.store.on_invalidate is None, "store already has a session")
         self.store.on_invalidate = self._invalidate
 
     def _invalidate(self, view, new):
+        self._restored.pop(view.seq, None)
         self.scheduler.waiting = [r for r in self.scheduler.waiting if r.work.view is not view]
         if view.seq in self.ledger and self.ledger[view.seq].view is view:
             old = self.ledger.pop(view.seq)
@@ -52,13 +57,15 @@ class Session:
 
     def identity(self):
         self.plan.validate()
+        require(self.store.model is self.model is self.store._issuer, "foreign state issuer")
+        require(torch.get_float32_matmul_precision() == self.precision, "stale numeric policy")
         return (
             self.model.digest,
-            (self.model.generation, tuple(id(t) for t in self.model.weights)),
+            self.model.generation,
             "text.zero-based.causal",
-            self.store.rules.digest,
+            self.model.schema,
             "qwen35.stage@1",
-            (self.plan.version, self.plan.binding, "bf16-gdn-fp32"),
+            (self.plan.bound.digest, "bf16-gdn-fp32", self.precision),
         )
 
     def current(self, seq):
@@ -77,6 +84,7 @@ class Session:
         work = tuple(Work(x.view, tuple(x.tokens), x.ticket) for x in work)
         readouts = tuple(readouts)
         require(work, "empty work")
+        require(torch.get_float32_matmul_precision() == self.precision, "stale numeric policy")
         for item in work:
             if item.ticket is not None:
                 require(
@@ -104,6 +112,7 @@ class Session:
                 if self.store.view(name) is not base.view:
                     self.ledger[name] = replace(base, view=self.store.view(name))
                 continue
+            self._restored.pop(name, None)
             view = self.store.view(name)
             rows = [r for r in readouts if offset - len(item.tokens) <= r < offset]
             prediction = (
@@ -119,19 +128,29 @@ class Session:
         if not self.model.lora:
             require(adapter is None, "unexpected adapter")
             return identity
-        self.store.resolve(adapter)
-        return (identity[0], (identity[1], adapter), *identity[2:])
+        self.store._weight(adapter)
+        digest = None if adapter is None else adapter.digest
+        return (identity[0], (identity[1], digest), *identity[2:])
+
+    def _binding(self, view):
+        return self._identity_for(self.store.adapter(view) if self.model.lora else None)
 
     def remember(self, seq):
         h = self.current(seq)
         require(h.view.length == len(h.tokens) > 0 and sum(h.cuts) == h.view.length, "incomplete history")
-        adapter = self.store.adapter(h.view) if self.model.lora else None
-        key = (self._identity_for(adapter), h.tokens, h.cuts)
+        key = (self._binding(h.view), h.tokens, h.cuts)
+        saved = boundary.text(h, key[0])
+        saved.check(self.store.slots, h.view.length, ready=not self.store._poisoned)
         if key in self.entries:
-            return self.entries[key][0]
+            pin, prediction = self.entries[key]
+            require(self.store.covers(pin, h.view.length), "incomplete checkpoint")
+            if prediction is not None or h.prediction is None:
+                return pin
+            # A state-only hit cannot supply a later prediction. Upgrade from a real last-row read.
+            self.evict(key)
         if len(self.entries) == self.capacity:
             self.evict(next(iter(self.entries)))
-        pin = self.store.pin(h.view)
+        pin = self.store.pin(h.view, checkpoint=saved)
         self.entries[key] = (pin, h.prediction)
         return pin
 
@@ -162,6 +181,8 @@ class Session:
                     all(matches) and exact and complete and prefix == len(ids) > best,
                     "unsafe prefix hit",
                 )
+                expected = boundary.Boundary(requested, ids, parts, (len(ids),), prediction=prediction)
+                pin.checkpoint.check(self.store.slots, len(ids), expected=expected, ready=complete)
                 best, hit = len(ids), (key, pin, prediction)
         return hit
 
@@ -175,6 +196,38 @@ class Session:
         self.ledger[seq] = History(view, ids, parts, prediction)
         return view, tokens[len(ids) :]
 
+    def restore(self, view, pin, tokens, cuts):
+        """Install a complete local checkpoint once into this exact idle, empty incarnation."""
+        ids, parts = tuple(tokens), tuple(cuts)
+        validate_tokens(self.model.c, ids)
+        require(all(type(n) is int and n > 0 for n in parts) and sum(parts) == len(ids), "invalid cuts")
+        db, seq = self.store, view.seq
+        h = self.current(seq)
+        identity = self._binding(h.view)
+        db._check_view(h.view)
+        previous = self._restored.get(seq)
+        if previous is not None and previous[0] is view:
+            require(
+                previous[1] is pin and previous[2] is h and (ids, parts) == (h.tokens, h.cuts),
+                "conflicting recovery retry",
+            )
+            return h
+        require(h.view is view and not view.length and not view.version, "stale or nonempty target")
+        require(
+            not self.scheduler.running and not any(r.work.view is view for r in self.scheduler.waiting),
+            "busy restore target",
+        )
+        entry = self.entries.get((identity, ids, parts))
+        require(entry is not None and entry[0] is pin, "wrong checkpoint or parameters")
+        expected = boundary.Boundary(identity, ids, parts, (len(ids),), prediction=entry[1])
+        pin.checkpoint.check(
+            db.slots, len(ids), expected=expected, ready=db.covers(pin, len(ids)), need_prediction=True
+        )
+        restored = History(db._restore(view, pin), ids, parts, entry[1])
+        self.ledger[seq] = restored
+        self._restored[seq] = (view, pin, restored)
+        return restored
+
     def trial(self, seq, draft, *, can_replay=True):
         return Trial(self, seq, tuple(draft), can_replay)
 
@@ -186,6 +239,7 @@ class Trial:
         require(session.pending is None and not session.scheduler.running, "busy scheduler")
         self.session = session
         self.base = session.current(seq)
+        self.identity = session._binding(self.base.view)
         require(self.base.prediction is not None, "need verified previous prediction")
         require(type(can_replay) is bool, "invalid recovery capability")
         self.running = False
@@ -250,7 +304,8 @@ class Trial:
             require(
                 session.pending is self
                 and session.ticket is ticket
-                and session.current(view.seq) is self.base,
+                and session.current(view.seq) is self.base
+                and session._binding(view) == self.identity,
                 "stale proposal",
             )
             require(any(r.work.ticket is ticket for r in session.scheduler.waiting), "lost reservation")
