@@ -13,6 +13,7 @@ from blip_ops import adapters
 from engine_ir import Engine, Work
 from executor import lower
 from iree.compiler import ir
+from lowering import lower_stage
 from media import Feature, Features, Grid, Layout, Media, Source, fingerprint
 from packed_model import Frame, PackedEntry, require
 from state_ir import Batch, Store, View
@@ -234,6 +235,15 @@ class CaptionEngine(Engine):
     def __init__(self, model):
         super().__init__(model, store=MemoryStore(model))
         self._store = self.store
+        self.stage = lower_stage(self)
+
+    def step(self, work, readouts, *, decide=None):
+        def stage(ticket, segments, *values):
+            returned = []
+            self._record.setdefault("private", []).append(returned)
+            return self.stage.execute(ticket, segments, *values, trace=returned.append)
+
+        return super().step(work, readouts, decide=decide, _stage=stage)
 
     def _pack(self, work, rows):
         require(self.store is self._store and self.store.model is self.model, "foreign caption store")
