@@ -1129,6 +1129,37 @@ static LogicalResult verifyMediaRound(func::FuncOp fn) {
   return success();
 }
 
+// Resume has three independent results. Query rows advance both cursors, but
+// only a separate memory retains feature bytes beyond the complete prompt.
+static LogicalResult verifyResume(func::FuncOp fn) {
+  auto index = [](Type t) { return t.isIndex(); };
+  if (fn.getName() != "resume" || tag(fn, "rsi.contract") != "media.resume@1" ||
+      !fn.getBody().hasOneBlock() || fn.getNumArguments() != 5 || fn.getNumResults() != 3 ||
+      !llvm::all_of(fn.getArgumentTypes(), index) || !llvm::all_of(fn.getResultTypes(), index))
+    return fn.emitError("invalid media resume ABI");
+  for (Operation &op : fn.front())
+    if (!isa<arith::ConstantOp, arith::CmpIOp, arith::AddIOp, arith::SelectOp, func::ReturnOp>(op))
+      return op.emitError("unexpected media resume effect");
+  auto ret = dyn_cast<func::ReturnOp>(fn.front().getTerminator());
+  if (!ret)
+    return fn.emitError("missing media resume coordinates");
+  auto a = fn.getArguments();
+  for (unsigned i = 0; i < 2; ++i) {
+    auto add = ret.getOperand(i).getDefiningOp<arith::AddIOp>();
+    if (!add || !((add.getLhs() == a[i] && add.getRhs() == a[4]) ||
+                  (add.getLhs() == a[4] && add.getRhs() == a[i])))
+      return fn.emitError("wrong media resume coordinates");
+  }
+  auto bytes = ret.getOperand(2).getDefiningOp<arith::SelectOp>();
+  if (!bytes || bytes.getTrueValue() != a[3] || !matchPattern(bytes.getFalseValue(), m_Zero()))
+    return fn.emitError("wrong retained memory");
+  auto keep = bytes.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!keep || keep.getPredicate() != arith::CmpIPredicate::ne || keep.getLhs() != a[2] ||
+      !matchPattern(keep.getRhs(), m_Zero()))
+    return fn.emitError("wrong memory condition");
+  return success();
+}
+
 // RFC 0031. Pure selection over a host-proven intersection. No handle is an operand.
 static LogicalResult verifyRecovery(func::FuncOp fn) {
   if (fn.getName() != "recover" || tag(fn, "rsi.contract") != "state.recover@1" ||
@@ -1255,8 +1286,13 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     return failure();
   if (contract == "spec.round@1" && failed(verifyRound(fn)))
     return failure();
-  if (contract == "state.transfer@1" && failed(verifyTransfer(fn)))
-    return failure();
+  if (contract.starts_with("media.resume@") || fn.getName() == "resume")
+    return verifyResume(fn);
+  if (contract.starts_with("state.transfer@") || fn.getName() == "handoff" || fn->hasAttr("rsi.wire")) {
+    if (contract != "state.transfer@1" || fn.getName() != "handoff")
+      return fn.emitError("invalid transfer entry");
+    return verifyTransfer(fn);
+  }
   if (contract == "engine.streams@1" && failed(verifyStreams(fn)))
     return failure();
   if (contract == "plan.step@1" && (failed(verifyEvents(fn)) || failed(verifyScratch(fn))))

@@ -136,12 +136,19 @@ if __name__ == "__main__":
     run(spec.replace("rsi.max_depth = 4", "rsi.max_depth = 5"), "invalid speculation entry")
     transfer = (FIXTURES / "transfer.mlir").read_text()
     run(run(transfer))
+    run(transfer.replace("state.transfer@1", "state.transfer@2"), "invalid transfer entry")
+    run(transfer.replace("@handoff", "@relabel"), "invalid transfer entry")
     run(transfer.replace("@install(%permit)", "@install(%ready)"), "invalid transfer dependency")
     run(transfer.replace('"decode"', '"prefill"', 1), "invalid transfer dependency at prepare")
     run(transfer.replace("rsi.decode_rows = 2", "rsi.decode_rows = 0"), "invalid transfer layout")
     bridge = (FIXTURES / "media-transfer.mlir").read_text()
     run(run(bridge))
     for old, new, why in [
+        ("media.resume@1", "media.resume@2", "invalid media resume ABI"),
+        ("%advance, %decoded", "%language, %decoded", "wrong media resume coordinates"),
+        ("%language, %decoded", "%language, %memory", "wrong media resume coordinates"),
+        ("%memory, %zero", "%language, %zero", "wrong memory condition"),
+        ("%feature_bytes, %zero", "%zero, %feature_bytes", "wrong retained memory"),
         ("qwen35.image@1", "qwen35.logical@1", "invalid transfer layout"),
         ("prefill_rows = 0", "prefill_rows = 4", "invalid transfer layout"),
         ("contiguous", "kv", "invalid transfer layout"),
