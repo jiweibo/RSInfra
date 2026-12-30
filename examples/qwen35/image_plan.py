@@ -2,17 +2,15 @@
 
 from dataclasses import replace
 
-import model_ir
 import torch
-from cuda_plan import CudaPlan
+from cuda_plan import CudaPlan, decode_recipe
 from engine_ir import Engine
 from image_model import ImageEngine, ImageFrame, ImageModel, ImageWork
 from iree.compiler import ir
+from lowering import specialize_plan
 from media_transfer import Head, ImageRoute, identity
-from packed_binding import SEGMENTED
 from packed_model import PackedEntry, require, validate_tokens
 from paged import PagedBatch, PagedStore
-from rules import MLIR
 from transfer import Placement, content_digest
 
 
@@ -57,7 +55,6 @@ class DecodeStore(Placement, PagedStore):
     def adapter(self, view):
         self._check_view(view)
         require(self._owners[view.seq] is None, "unexpected image adapter")
-        return None
 
     def authorized(self, view):
         self._check_view(view)
@@ -122,34 +119,19 @@ class DecodeEngine(Engine):
     _pack = ImageEngine._pack
 
 
-def specialize(layout, capacity):
-    """Edit only binding attributes and the guard limit on private copies of RFCs 0011 and 0020."""
+def specialize(engine, capacity):
+    """Only the guard limit and image cursor ABI differ from a text continuation."""
     require(type(capacity) is int and 1 <= capacity <= 128, "invalid image graph capacity")
-    with ir.Context(), ir.Location.unknown():
-        plan = ir.Module.parse((MLIR / "plan.mlir").read_text())
-        table = ir.SymbolTable(plan.operation)
-        (dispatch,) = [op for op in table["plan"].entry_block.operations if "rsi.bind" in op.attributes]
-        for key, value in [
-            ("impl", SEGMENTED),
-            ("symbol", "segment_mlp"),
-            ("operator", "qwen35.packed.segment_mlp@1"),
-        ]:
-            dispatch.attributes["rsi." + key] = ir.StringAttr.get(value)
+    with ir.Context():
+        plan = ir.Module.parse(specialize_plan(engine.model, None))
+        guard = ir.SymbolTable(plan.operation)["guard"]
         (limit,) = [
-            op
-            for op in table["guard"].entry_block.operations
+            op for op in guard.entry_block.operations
             if op.operation.name == "arith.constant" and op.attributes["value"].value == 64
         ]
         limit.attributes["value"] = ir.IntegerAttr.get(ir.IndexType.get(), capacity)
-        recipe = ir.Module.parse((MLIR / "cuda-plan.mlir").read_text())
-        attrs = ir.SymbolTable(recipe.operation)["prepare"].attributes
-        attrs["rsi.model"] = ir.StringAttr.get(model_ir.IMAGE_ENTRY)
-        attrs["rsi.bank_order"] = ir.StringAttr.get(layout[1])
-        for key, value in [("capacity", capacity), ("page_rows", layout[0])]:
-            attrs["rsi." + key] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), value)
         plan.operation.verify()
-        recipe.operation.verify()
-        return str(plan), str(recipe)
+        return str(plan), decode_recipe(engine.store, image_capacity=capacity)
 
 
 class ImagePlan(CudaPlan):
@@ -157,7 +139,7 @@ class ImagePlan(CudaPlan):
 
     def __init__(self, engine, capacity):
         require(type(engine) is DecodeEngine and type(engine.store) is DecodeStore, "image decode only")
-        text, recipe = specialize(engine.store.layout, capacity)
+        text, recipe = specialize(engine, capacity)
         super().__init__(engine, text=text, recipe=recipe)
 
     def supports_placement(self, view):

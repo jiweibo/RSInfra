@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import lowering_evidence
 import torch
 from cross_transfer import read_memory, send_memory
 from cuda_plan import Image, Launch
@@ -104,7 +105,7 @@ def malformed(d, receiver, packet, alternate):
     for key, value in [("weights", "0" * 64), ("vision_weights", "1" * 64), ("generation", 0)]:
         bad = deepcopy(header)
         bad["identity"][key] = value
-        errors[key] = refuse(lambda: receiver.prepare(pack(bad, tensors)), "incompatible")
+        errors[key] = refuse(lambda bad=bad: receiver.prepare(pack(bad, tensors)), "incompatible")
     for key, value in [
         ("epoch", 0),
         ("next_axes", [71, 71, 71]),
@@ -120,7 +121,7 @@ def malformed(d, receiver, packet, alternate):
             target[key] = value
         else:
             target["cursor"][key] = value
-        errors[key] = refuse(lambda: receiver.prepare(pack(bad, tensors)), "wrong image")
+        errors[key] = refuse(lambda bad=bad: receiver.prepare(pack(bad, tensors)), "wrong image")
     del tensors["layer0.recurrent"]
     errors["missing"] = refuse(lambda: receiver.prepare(pack(header, tensors)), "incomplete snapshot")
     db = d.store
@@ -165,7 +166,7 @@ def fallback(d, v, token, reason, generation):
     return {"guard": reason, "submitted": 0, "calls": t["calls"], "published": False}
 
 
-def fail_and_recover(d, v, token, gpu):
+def fail_and_recover(d, v, token, gpu, evidence):
     # After a side effect there is no automatic replay. A caller may explicitly resume
     # from the previous commit only after a successful drain and lease release.
     db, p = d.store, d.plan
@@ -188,9 +189,11 @@ def fail_and_recover(d, v, token, gpu):
         and not d.engine.history[-1]["published"],
         "unsafe retry",
     )
+    evidence.append(lowering_evidence.observation(p))
     compare_slots(db.snapshot(v), state, "after failure")
     p.release()
     scores = d.step(v, token)["B"]
+    evidence.append(lowering_evidence.observation(p))
     row = p.traces[-1]
     check(row["backend"] == "torch-eager" and row["submitted"] == 0 and row["calls"] == 1, "recovery")
     return scores, {
@@ -203,7 +206,7 @@ def fail_and_recover(d, v, token, gpu):
 
 
 @torch.inference_mode()
-def decode(path, config, device, output, intent, alternate, memory, pipe, profile):
+def decode(path, config, device, output, intent, alternate, memory, pipe, profile, lowering=None):
     torch.set_num_threads(4)
     route, gpu = ImageRoute(), device == "cuda"
     m = DecodeModel(*load(path, device), *load_vision(path, config, device))
@@ -242,11 +245,13 @@ def decode(path, config, device, output, intent, alternate, memory, pipe, profil
         generation = plan.prepare(view)
         compare_slots(db.snapshot(view), initial, "capture modified prefix")
         guards = [fallback(d, view, token, "not-captured", plan.generation + 1)]
+        evidence = [lowering_evidence.observation(plan)]
         if gpu:
             image = plan.image
             check(image.ready and len(image.graphs) == 7 and image.stable(), "missing physical capture")
             with patch.object(image, "extra", (image.extra[0].clone(), *image.extra[1:])):
                 guards.append(fallback(d, view, token, "address-changed", generation))
+                evidence.append(lowering_evidence.observation(plan))
         else:
             check(generation is None and plan.image is None, "unexpected device capture")
             image = Image(plan, view)
@@ -266,6 +271,12 @@ def decode(path, config, device, output, intent, alternate, memory, pipe, profil
                 torch.cuda.synchronize()
                 torch.cuda.cudart().cudaProfilerStop()
             t = plan.traces[-1]
+            evidence.append(lowering_evidence.observation(plan))
+            check(
+                evidence[-1]["private_returns"] == [f"layer{j}" for j in range(len(m.c.layer_types))]
+                and len(evidence[-1]["selected_returns"]) == int(not gpu),
+                "wrong stage or eager binding evidence",
+            )
             live = d.current("B")
             check(receiver.install(grant) == ack and d.current("B") is live, "late ACK rewound history")
             check(t["calls"] == 1 and not plan.fence and plan.active is None, "unfinished step")
@@ -305,7 +316,9 @@ def decode(path, config, device, output, intent, alternate, memory, pipe, profil
             )
             token = live.prediction
             replies.append(observation(d, scores))
-        scores, failure = fail_and_recover(d, db.view("B"), token, gpu)
+        scores, failure = fail_and_recover(d, db.view("B"), token, gpu, evidence)
+        if lowering:
+            lowering_evidence.archive(plan, lowering, evidence)
         replies.append(observation(d, scores))
         for data in replies:
             pipe.send_bytes(data)
@@ -496,7 +509,7 @@ def compare_reply(data, p, ref, i, local=None):
 
 
 @torch.inference_mode()
-def run(path, config, device, output, *, profile=False, replay=None):
+def run(path, config, device, output, *, profile=False, replay=None, lowering=None):
     check(not profile or device == "cuda", "profiling requires CUDA")
     output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(4)
@@ -505,9 +518,9 @@ def run(path, config, device, output, *, profile=False, replay=None):
     first, memory, payload = send_memory(device)
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe()
-    worker = context.Process(
-        target=decode, args=(path, config, device, output, intent, alternate, memory, child, profile)
-    )
+    # Keep the existing spawn ABI when a previous-version decode peer reads the packet.
+    args = (path, config, device, output, intent, alternate, memory, child, profile)
+    worker = context.Process(target=decode, args=args if lowering is None else (*args, lowering))
     worker.start()
     child.close()
     try:
@@ -541,7 +554,7 @@ def run(path, config, device, output, *, profile=False, replay=None):
         hf.model.rope_deltas = delta.clone()
         observed = []
         hook = hf.model.language_model.rotary_emb.register_forward_hook(
-            lambda module, args, result: observed.append(args[1].clone())
+            lambda module, args, result, observed=observed: observed.append(args[1].clone())
         )
         try:
             ref = hf(
@@ -603,5 +616,9 @@ if __name__ == "__main__":
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--replay", type=Path)
+    parser.add_argument("--lowering", type=Path, help="Write stage IR and actual calls outside the wire archive")
     args = parser.parse_args()
-    run(args.model, args.processor, args.device, args.output, profile=args.profile, replay=args.replay)
+    run(
+        args.model, args.processor, args.device, args.output,
+        profile=args.profile, replay=args.replay, lowering=args.lowering,
+    )

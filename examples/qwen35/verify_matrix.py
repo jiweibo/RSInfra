@@ -16,16 +16,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
-from cuda_plan import CudaPlan, Image, stamp
+from cuda_plan import CudaPlan, Image, decode_recipe, stamp
 from engine_ir import Engine, Work
 from hf_import import REVISION, load
-from iree.compiler import ir
 from lora import TARGET, fixture
 from packed_model import PackedModel
 from plan import Plan
 from prefix_spec import Session
 from reference import load_reference
-from rules import MLIR, Rules
+from rules import Rules
 from transfer import PlacedStore, Receiver, Route, Sender, content_digest, pack, unpack
 from verify import check
 from verify_engine import audit_entry, compare, compare_slots, difference, hf_slots
@@ -67,16 +66,6 @@ def policy(text=None):
         )
         check(rules.classify(*facts) == expected, f"unsafe composition {facts}")
     return rules
-
-
-def decode_recipe(db):
-    with ir.Context():
-        m = ir.Module.parse((MLIR / "cuda-plan.mlir").read_text())
-        attrs = ir.SymbolTable(m.operation)["prepare"].attributes
-        attrs["rsi.page_rows"] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), db.page_rows)
-        attrs["rsi.bank_order"] = ir.StringAttr.get(db.bank_order)
-        m.operation.verify()
-        return str(m)
 
 
 def install(db, name, version=1):

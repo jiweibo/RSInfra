@@ -14,7 +14,7 @@ export TMPDIR="$scratch"
   --cuda-trace-scope=process-tree --cuda-graph-trace=node --kill=none \
   --capture-range=cudaProfilerApi --capture-range-end=stop -o "$out/trace" \
   python -u examples/qwen35/verify_media_transfer.py "$model" --processor "$processor" \
-    --device cuda --output "$out/probe" --profile
+    --device cuda --output "$out/probe" --profile --lowering "$out/lowering"
 "$nsys" export --type=sqlite --output="$out/trace.sqlite" "$out/trace.nsys-rep"
 "$nsys" stats -r cuda_api_sum,cuda_gpu_kern_sum,nvtx_pushpop_sum \
   --format csv --output "$out/stats" "$out/trace.sqlite"

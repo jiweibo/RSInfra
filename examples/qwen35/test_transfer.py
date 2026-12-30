@@ -19,7 +19,7 @@ from state_ir import storage_ids
 from streams import streamed
 from test_core import verify
 from test_packed_model import tiny
-from test_storage import equal_slots
+from test_storage import equal_slots, fail_copy
 from transfer import PlacedStore, Receiver, Route, Sender, pack, unpack
 
 
@@ -300,7 +300,7 @@ class TransferTests(unittest.TestCase):
             Receiver(small, handle, self.src.instance).prepare(self.packet)
         for failure in ("scatter", "gather"):
             with (
-                patch.object(self.dst.rules, failure, side_effect=RuntimeError("copy")),
+                fail_copy(self.dst, failure, "copy"),
                 self.assertRaisesRegex(RuntimeError, "copy"),
             ):
                 self.sink.prepare(self.packet)

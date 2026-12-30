@@ -16,8 +16,8 @@ import torch
 from packed_model import check_slots, require, slot_specs
 
 
-def stage_module(c):
-    """Emit the storage boundary for rsi-opt. The IREE wheel has no RSI dialect."""
+def stage_module(c, *, generic=False):
+    """Use generic ODS syntax for the Python binder. Preserve legacy checkpoint ABIs."""
     args, body, results, types = ["%segments: tensor<?xi32>"], [], [], []
     schema = model_ir.schema(c)
     for i in range(len(c.layer_types)):
@@ -34,14 +34,23 @@ def stage_module(c):
         require(mode == slots[1].mode, "inconsistent state pair")
         operands = ", ".join(["%segments", *names])
         signature = ", ".join(["tensor<?xi32>", *pair, view, lease])
-        body.append(
-            f'    %d{i} = rsi.stage_pair({operands}) #rsi.update<"{mode}"> as ({signature}) -> {delta}'
-        )
+        if generic:
+            body.append(
+                f'    %d{i} = "rsi.stage_pair"({operands}) {{update = #rsi.update<"{mode}">}}'
+                f" : ({signature}) -> {delta}"
+            )
+        else:
+            body.append(
+                f'    %d{i} = rsi.stage_pair({operands}) #rsi.update<"{mode}"> as ({signature}) -> {delta}'
+            )
         results.append(f"%d{i}")
         types.append(delta)
     result_types = ", ".join(types)
     contract = 'rsi.contract = "qwen35.stage@1"'
-    if c.kv_dtype == "f32":
+    if generic:
+        require(c.kv_dtype == "bf16", "packed stage requires BF16 KV")
+        contract = f'rsi.contract = "state.packed@1", rsi.layers = {len(types)} : i64'
+    elif c.kv_dtype == "f32":
         require(all(s.mode == "append" for s in schema), "expected KV-only projection")
         contract = (
             f'rsi.contract = "state.kv@1", rsi.layers = {len(types)} : i64, '
@@ -181,7 +190,7 @@ class Batch:
         self._deltas = {}
         self._text = {}
         self._ready = False
-        self.workspace = None
+        self.workspace = self.lowered_stage = None
 
     def __enter__(self):
         require(not self._active and not self._used, "consumed reservation")
@@ -253,6 +262,33 @@ class Batch:
         self._ready = True
         return handles
 
+    def _private_values(self, i, pending):
+        segments = self.frame.segments
+        lo, hi = segments[i : i + 2]
+        values = []
+
+        def emit(mode, ranges, *updates):
+            require(ranges is segments, "foreign segments")
+            for new in updates:
+                j = len(values)
+                require(
+                    j < len(pending) and pending[j] is new and self.store.model.schema[j].mode == mode,
+                    "misrouted private update",
+                )
+                if mode == "append":
+                    values.append(self._join("staging", (self._bases[i][j], new[lo:hi])))
+                else:
+                    values.append(new[i : i + 1].clone())
+
+        if self.lowered_stage is None:
+            # Standalone Engine / contiguous reference.
+            for slot, new in zip(self.store.model.schema, pending, strict=True):
+                emit(slot.mode, segments, new)
+        else:
+            result = self.lowered_stage(emit, segments, *pending)
+            require(result is emit and len(values) == len(pending), "incomplete private writes")
+        return tuple(values)
+
     def _prepare(self, pending):
         # The streamed entry records its last device event after *all* private copies.
         require(
@@ -280,12 +316,7 @@ class Batch:
                 write=True,
                 exclusive=view.seq in self.store._busy,
             )
-            values = []
-            for j, (old, new) in enumerate(zip(self._bases[i], pending, strict=True)):
-                if model.schema[j].mode == "append":
-                    values.append(self._join("staging", (old, new[l:r])))
-                else:
-                    values.append(new[i : i + 1].clone())
+            values = self._private_values(i, pending)
             end = view.length + r - l
             if view.seq in self.store._text:
                 base = self.store._text[view.seq]

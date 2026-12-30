@@ -9,8 +9,8 @@ from types import MappingProxyType
 
 import model_input
 import model_ir
-import state_boundary as boundary
 import numpy as np
+import state_boundary as boundary
 import torch
 from engine_ir import Engine, Work
 from executor import lower

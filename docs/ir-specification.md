@@ -9,8 +9,9 @@
 | 模型接受什么，一行属于谁，哪些位置能读哪些特征 | [第一章 · Model IR 与输入，RFC 0029](model-input.md) · [入口声明](../examples/qwen35/model_input.py) · [段规则](../examples/mlir/model-input.mlir) · [消费点检查](../compiler/rsi-opt.cpp) | P0 第一项 |
 | 哪一代权重、状态和特征可读，谁能写，何时完成 | [第二章 · Resource 与 Effect，RFC 0030](resource-effects.md) · [权限和特征读取](../examples/mlir/resources.mlir) · [实例检查](../examples/qwen35/resources.py) · [无权重运行](../examples/qwen35/resource_demo.py) | P0 第二项 |
 | 哪些输入和状态足以从切点继续，谁能发布 | [第三章 · State Transfer，RFC 0031](state-transfer.md) · [恢复规则](../examples/mlir/state-recovery.mlir) · [共同终点](../examples/qwen35/state_boundary.py) · [无权重运行](../examples/qwen35/state_demo.py) | P0 第三项 |
+| 同一语义可以如何执行，哪个调用真的返回、提交和发布了 | [第四章 · Lowering Pipeline，RFC 0032](lowering-pipeline.md) · [状态写入](../examples/mlir/private-stage.mlir) · [转换](../examples/qwen35/lowering.py) · [无权重重放](../examples/qwen35/lowering_demo.py) · [离线检查](../examples/qwen35/check_lowering.py) | P1 第一项 |
 
-一次调用按 `模型族与版本 → 声明与绑定 → 冻结请求 → 切分与选行 → 计算和暂存 → 决定与发布` 阅读。[导读](ir-guide.md)和[跟跑](ir-walkthrough.md)说明为何计算、读出、提交可以分别是 4、2、3 行。第一章定义模型看得见的量。第二章约束每一步的资源使用。第三章用同一套完整性判据决定能否续跑。
+一次调用按 `模型族与版本 → 声明与绑定 → 冻结请求 → 切分与选行 → 计算和暂存 → 决定与发布` 阅读。[导读](ir-guide.md)和[跟跑](ir-walkthrough.md)说明为何计算、读出、提交可以分别是 4、2、3 行。第一章定义模型看得见的量。第二章约束每一步的资源使用。第三章用同一套完整性判据决定能否续跑。第四章规定如何把这些约束保留到执行计划、实际调用和发布记录中。
 
 ## 第二章 · Resource 与 Effect
 
@@ -59,7 +60,7 @@
 2. 资源访问仍由 `resource.access@1`、ODS 效果和签发者共同约束。已提交读、私有写、借用、代次、最后一次使用完成与异常隔离都必须可检查。
 3. `qwen35.stage@1`、`spec.resolve@1` 保持整段语义。新增 `state.recover@1` 只给出纯判定。保留 `state.transfer@1`、`media.resume@1`、两种 Qwen wire 与现有安装次序。Python 对象、缓存键的内部元组和物理页表不构成跨版本 ABI。
 
-### 尚未覆盖与后续 Lowering 的最小边界
+### P0 向 Lowering 交付的最小边界
 
 | 需要保留 | 后续转换必须交还的证据 |
 |---|---|
@@ -67,7 +68,20 @@
 | 权限、效果、别名、存活期和跨流依赖 | 真实绑定与代次、允许的读写范围、发射与完成、回退发生在何时。完成未知时保留隔离信息 |
 | 整条序列的共同边界、读出来源和唯一写者 | 槽覆盖、执行路径、私有结果和最终决定。允许折叠纯规则，必须保留授权、发布和回收次序 |
 
-尚未支持从长试算直接安装内部状态、图片内部跨进程迁移、图文 LoRA、持久故障恢复、跨卡或跨机交接。视频音频仅有结构验证。独立记忆仍需第二种真实 VLM 检验。未对性能作结论。后续 Lowering、可视化和第二种真实 VLM 由 #35 单独安排。
+尚未支持从长试算直接安装内部状态、图片内部跨进程迁移、图文 LoRA、持久故障恢复、跨卡或跨机交接。视频音频仅有结构验证。独立记忆仍需第二种真实 VLM 检验。未对性能作结论。可视化和第二种真实 VLM 由 #35 单独安排。
+
+## 第四章 · Lowering Pipeline
+
+[RFC 0032](lowering-pipeline.md) 的适用入口是 Qwen3.5 packed Plan。语义程序按第一章命名输入和输出，按第二章保留授权和完成顺序，按第三章保留已提交边界。一次 Lowering 可以改变实现、布局和本地提交方式。每个目标都要重新核验自己的真实资源。
+
+| 必须核对的关系 | 产物与消费者 |
+|---|---|
+| `@extend` 返回值与 `state.packed@1` 逐槽一致，`@step` 的票据有序 | [lower_stage](../examples/qwen35/lowering.py) 生成 `plan.stage@1`。每次 [Batch](../examples/qwen35/state_ir.py) 按请求执行私有写入。只有完成与授权均成立才允许发布 |
+| 布局变换保留物理位置与检查语义 | [PagedStore](../examples/qwen35/paged.py) 解释规范化后的地址与复制程序。已识别模板才使用标准 Pass，其他允许的程序保留算术检查 |
+| 选型、绑定和实际调用可以分别复核 | [Plan](../examples/qwen35/plan.py) 核对事件、工作区和能力。绑定副本只替换选定站点。[CudaPlan](../examples/qwen35/cuda_plan.py) 在首段提交前复查本地捕获 |
+| 发射与可见状态可以分别复核 | [归档](../examples/qwen35/lowering_evidence.py) 的 `lowering@1` 用阶段摘要、调用点和结果号连接实际返回、回放计数与发布。物理活动另取 [Nsight 证据](../examples/qwen35/trace_media.sh)。已提交的工作失败时中止，确认排空才能显式从旧边界重试 |
+
+[复现步骤](lowering-pipeline.md#7-可复现实验)和[验收边界](lowering-pipeline.md#8-验收结果和证据边界)区分注册验证、宿主转换、CPU 对照和设备实测。
 
 ## 如何判定符合
 
