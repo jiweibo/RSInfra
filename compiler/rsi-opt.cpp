@@ -8,11 +8,13 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/DialectImplementation.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -234,6 +236,8 @@ static LogicalResult verifyResources(func::FuncOp fn) {
     auto parameter = get("rsi.parameter");
     if (!!input + !!weight + !!slot + !!parameter != 1)
       return fn.emitError("expected exactly one resource role for argument ") << i;
+    if (fn.getArgAttrDict(i).size() != 1)
+      return fn.emitError("invalid model resource attributes");
     if (parameter) {
       if (!routed || table || parameter.getValue() != targetWeight ||
           i + 1 != fn.getNumArguments())
@@ -355,6 +359,85 @@ static LogicalResult verifyResources(func::FuncOp fn) {
   }
   if (users.size() != 2 || !users.count("embedding") || !users.count("tied_head"))
     return fn.emitError("embedding and head must share one weight");
+  return success();
+}
+
+// The executable packed model ABI imports closed tensor operators. A new nested
+// region or a call through an unverified helper cannot inherit read authority.
+static LogicalResult verifyModelEffects(func::FuncOp fn) {
+  for (Operation &op : fn.front()) {
+    if (isa<func::ReturnOp>(&op))
+      continue;
+    if (auto call = dyn_cast<func::CallOp>(op)) {
+      auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+      if (!decl || !decl.isExternal() || !decl->hasAttrOfType<UnitAttr>("rsi.native") ||
+          tag(call, "rsi.site").empty() || call->hasAttr("rsi.effect") || decl->hasAttr("rsi.effect") ||
+          tag(decl, "rsi.impl").empty() || !call.getNumResults() ||
+          !llvm::all_of(call.getResultTypes(), [](Type t) { return isa<RankedTensorType>(t); }))
+        return op.emitError("unverified model resource effect");
+      // Cross imports have their own exact allowlist. The selected MLP may use
+      // a specialized name. Registry still verifies the artifact and ABI.
+      StringRef contract = tag(fn, "rsi.contract");
+      if (contract != "media.cross@1") {
+        StringRef name = call.getCallee(), impl = tag(decl, "rsi.impl");
+        if (name == "mlp_selected" && decl->hasAttr("rsi.selected_site")) {
+          name = contract == "qwen35.packed_extend@2" ? "lora_mlp" :
+                 contract == "qwen35.image_extend@1" ? "segment_mlp" : "mlp";
+          if (name == "mlp" && impl == "torch.mlp.up_first@1")
+            impl = "torch.mlp";
+        }
+        bool vision = contract == "qwen35.image_encode@1";
+        bool neox = contract == "neox.packed_extend@1";
+        StringRef prefix = vision ? "qwen35.image." : neox ? "neox.packed." : "qwen35.packed.";
+        const StringRef imported[] = {"embed", "rope", "rms", "norm", "attention", "mlp", "head",
+                                      "select", "linear_attention", "full_attention", "segment_rms",
+                                      "segment_mlp", "lora_mlp", "inject", "mrope", "patch",
+                                      "vision_attention", "vision_mlp", "merge"};
+        if (!llvm::is_contained(imported, name) || impl != ("torch." + name).str() ||
+            tag(decl, "rsi.contract") != (prefix + name + "@1").str())
+          return op.emitError("unknown model resource effect");
+      }
+      continue;
+    }
+    if (op.getNumRegions() || !isMemoryEffectFree(&op))
+      return op.emitError("unverified model resource effect");
+  }
+  return success();
+}
+
+// Plan offsets are byte intervals. Event lifetimes are also half open.
+static LogicalResult verifyScratch(func::FuncOp fn) {
+  auto records = fn->getAttrOfType<ArrayAttr>("rsi.scratch");
+  if (!records || records.size() != 3)
+    return fn.emitError("missing workspace region");
+  struct Interval { int64_t start, stop, begin, end; };
+  SmallVector<Interval> live;
+  llvm::StringSet<> names;
+  for (Attribute a : records) {
+    auto record = dyn_cast<DictionaryAttr>(a);
+    if (!record)
+      return fn.emitError("invalid workspace region");
+    auto name = record.getAs<StringAttr>("name"), space = record.getAs<StringAttr>("space");
+    if (!name || !names.insert(name.getValue()).second || !space || space.getValue() != "device")
+      return fn.emitError("invalid workspace identity");
+    auto number = [&](StringRef key) -> int64_t {
+      auto field = record.getAs<IntegerAttr>(key);
+      return field && field.getType().isSignlessInteger(64) ? field.getInt() : -1;
+    };
+    int64_t start = number("offset"), size = number("bytes"), begin = number("begin"), end = number("end");
+    if (start < 0 || start % 256 || size < 8192 || start > INT64_MAX - size ||
+        begin < 0 || begin >= end || end > 6)
+      return fn.emitError("invalid workspace interval");
+    StringRef role = name.getValue();
+    if (!((role == "input" && begin == 0 && end >= 3) ||
+          (role == "hidden" && begin <= 1 && end >= 4) ||
+          (role == "staging" && begin <= 3 && end >= 5)))
+      return fn.emitError("premature workspace release or unknown role");
+    for (const Interval &other : live)
+      if (start < other.stop && other.start < start + size && begin < other.end && other.begin < end)
+        return fn.emitError("overlapping live workspace regions");
+    live.push_back({start, start + size, begin, end});
+  }
   return success();
 }
 
@@ -655,6 +738,39 @@ static LogicalResult verifyAccess(func::FuncOp fn) {
     if (!isa<arith::ConstantOp, arith::CmpIOp, arith::AndIOp, arith::OrIOp,
              arith::XOrIOp, func::ReturnOp>(op))
       return op.emitError("unexpected resource guard effect");
+  // Accept reassociation, constant hoisting and CSE. All six checks must still
+  // reach the return, including the exclusivity test on the write path.
+  auto args = fn.getArguments();
+  auto ret = dyn_cast<func::ReturnOp>(fn.front().getTerminator());
+  if (!ret)
+    return fn.emitError("missing resource guard return");
+  SmallVector<Value> todo{ret.getOperand(0)};
+  llvm::SmallDenseSet<Value> visited;
+  bool live = false, same = false, ordered = false, bounded = false, mode = false, permission = false;
+  using Pred = arith::CmpIPredicate;
+  while (!todo.empty()) {
+    Value term = todo.pop_back_val();
+    if (!visited.insert(term).second)
+      continue;
+    if (auto both = term.getDefiningOp<arith::AndIOp>()) {
+      todo.push_back(both.getLhs());
+      todo.push_back(both.getRhs());
+    } else if (auto cmp = term.getDefiningOp<arith::CmpIOp>()) {
+      auto p = cmp.getPredicate();
+      Value a = cmp.getLhs(), b = cmp.getRhs();
+      live |= p == Pred::ugt && a == args[0] && matchPattern(b, m_Zero());
+      same |= p == Pred::eq && a == args[0] && b == args[1];
+      ordered |= p == Pred::ule && a == args[2] && b == args[3];
+      bounded |= p == Pred::ule && a == args[3] && b == args[4];
+      mode |= p == Pred::eq && a == args[5] && b == args[6];
+    } else if (auto either = term.getDefiningOp<arith::OrIOp>()) {
+      auto neg = either.getLhs().getDefiningOp<arith::XOrIOp>();
+      permission |= either.getRhs() == args[7] && neg && neg.getLhs() == args[5] &&
+                    matchPattern(neg.getRhs(), m_One());
+    }
+  }
+  if (!live || !same || !ordered || !bounded || !mode || !permission)
+    return fn.emitError("incomplete resource guard");
   return success();
 }
 
@@ -1017,7 +1133,7 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (contract == "resource.access@1" || fn->hasAttr("rsi.resources"))
     return verifyAccess(fn);
-  if (contract == "resource.borrow@1" || fn.getName() == "borrow") {
+  if (contract.starts_with("resource.") || fn.getName() == "borrow") {
     if (contract != "resource.borrow@1")
       return fn.emitError("unknown resource borrow version");
     return verifyStorage(fn, false, true);
@@ -1052,6 +1168,9 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
              fn.getNumArguments() && fn.getArgAttr(0, "rsi.input")) {
     return fn.emitError("unknown model input contract");
   }
+  if ((decoder || contract == "qwen35.image_encode@1" || contract == "media.cross@1") &&
+      failed(verifyModelEffects(fn)))
+    return failure();
   if ((contract == "graph.prepare@1" || contract == "graph.submit@1") &&
       failed(verifyGraph(fn, contract == "graph.prepare@1")))
     return failure();
@@ -1065,7 +1184,7 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     return failure();
   if (contract == "engine.streams@1" && failed(verifyStreams(fn)))
     return failure();
-  if (contract == "plan.step@1" && failed(verifyEvents(fn)))
+  if (contract == "plan.step@1" && (failed(verifyEvents(fn)) || failed(verifyScratch(fn))))
     return failure();
   if (contract == "state.pair@1" || contract == "qwen35.stage@1" || contract == "state.kv@1")
     return verifyStage(fn, contract);
