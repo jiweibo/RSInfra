@@ -1,6 +1,8 @@
 # RSInfra：可持续自优化的推理引擎
 
-[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0033 · 离线 IR 调试](docs/ir-debugging.md) 从 `layer3.k` 追到物理区，比较两份 MLP 计划，逐步查看取消、Graph 发射和显式恢复。运行 `python3 -I -S examples/qwen35/ir_debug.py --output build/ir-debug.html`，直接打开生成的 HTML。[上手示例](examples/ir-debug/README.md)只需 Python 标准库，无需权重、GPU 或联网。
+[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0034 · BLIP 独立视觉记忆](docs/blip-memory.md)展示同一句提示换图后，为什么第一词相同、下一词不同，以及丢弃一次 Decode 后怎样从旧位置重试。运行 `python3 -I -S examples/blip/replay.py --output build/blip.html`，打开[双图实测示例](examples/blip/README.md)，无需权重或联网。
+
+[RFC 0033 · 离线 IR 调试](docs/ir-debugging.md) 从 `layer3.k` 追到物理区，比较两份 MLP 计划，逐步查看取消、Graph 发射和显式恢复。运行 `python3 -I -S examples/qwen35/ir_debug.py --output build/ir-debug.html`，直接打开生成的 HTML。[上手示例](examples/ir-debug/README.md)只需 Python 标准库，无需权重、GPU 或联网。
 
 [RFC 0032 · Lowering Pipeline](docs/lowering-pipeline.md) 跟踪同一份语义 IR 的两种计划，说明如何核对选中的 MLP、私有状态写入与真实设备调用。可用[无权重示例](examples/qwen35/lowering_demo.py)重放，或用[离线检查器](examples/qwen35/check_lowering.py)复核阶段和来源。
 

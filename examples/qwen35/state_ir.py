@@ -47,7 +47,7 @@ def stage_module(c, *, generic=False):
         types.append(delta)
     result_types = ", ".join(types)
     contract = 'rsi.contract = "qwen35.stage@1"'
-    if generic:
+    if generic and c.kv_dtype != "f32":
         require(c.kv_dtype == "bf16", "packed stage requires BF16 KV")
         contract = f'rsi.contract = "state.packed@1", rsi.layers = {len(types)} : i64'
     elif c.kv_dtype == "f32":

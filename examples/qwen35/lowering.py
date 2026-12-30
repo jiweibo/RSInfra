@@ -60,7 +60,11 @@ def lower_stage(engine, source=None):
     """Check Model → State → Engine before binding any native implementation."""
     model, store = engine.model, engine.store
     model.check_identity()
-    store.validate_layout()
+    dense = model.c.kv_dtype == "f32"
+    if not dense:
+        store.validate_layout()
+    else:
+        require(not hasattr(store, "pool") and store.model is model, "expected dense KV store")
     require(sha(engine.text) == engine.digest and sha(model.text) == model.digest, "stale semantic IR")
     expected = stage_module(model.c, generic=True)
     if source is None:
@@ -77,12 +81,37 @@ def lower_stage(engine, source=None):
         ctx.allow_unregistered_dialects = True
         state = ir.Module.parse(source)
         state.operation.verify()
-        require(str(state) == str(ir.Module.parse(expected)), "state.packed@1 signature or wiring")
+        contract = "state.kv@1" if dense else "state.packed@1"
+        require(str(state) == str(ir.Module.parse(expected)), f"{contract} signature or wiring")
         ctx.allow_unregistered_dialects = False
         stage = ir.SymbolTable(state.operation)["stage"]
         *pairs, _ = stage.entry_block.operations
         updates = list(extend.type.results)[1:]
         require(len(updates) == 2 * len(pairs) == len(model.schema), "incomplete packed state")
+        # A contiguous FP32 store needs no page layout. Bind each ODS pair to the
+        # matching @extend result numbers and interpret the checked order on the host.
+        if dense:
+            offsets = {}
+            for k, ty in enumerate(updates):
+                arg = 1 + 4 * (k // 2) + k % 2
+                result = extend.res_attrs[k + 1]
+                require(
+                    stage.arg_attrs[arg]["rsi.state"] == result["rsi.state"]
+                    and result["rsi.update"].value == "append"
+                    and stage.arguments[arg].type == ty,
+                    "incompatible dense KV update",
+                )
+                offsets[stage.arguments[arg]] = k
+            groups = tuple((offsets[op.operands[1]], offsets[op.operands[2]]) for op in pairs)
+
+            def execute(ticket, ranges, *values, trace=None):
+                for i, (key, value) in enumerate(groups):
+                    ticket = write("append", ticket, ranges, values[key], values[value])
+                    if trace is not None:
+                        trace(f"layer{i}")
+                return ticket
+
+            return PrivateStage(source, str(state), execute)
         index = ir.IndexType.get()
         segments = stage.arguments[0].type
         out = ir.Module.create()

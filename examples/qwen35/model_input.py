@@ -65,11 +65,14 @@ AXES = Field("axes", "i64", (3, "T"))
 DESTINATIONS = Field("image_rows", "i64", ("F",))
 
 
-def frame_type(*, images=False):
+def frame_type(*, images=False, memory=False):
     # @pack carries a local feature ticket until the image lease is checked.
+    require(not (images and memory), "ambiguous fusion mode")
     types = [f.type for f in BASE]
     if images:
         types.extend([AXES.type, DESTINATIONS.type, "index"])
+    if memory:
+        types.append("index")
     return "tuple<" + ", ".join(types) + ">"
 
 

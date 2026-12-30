@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{{js-hash}}'; style-src 'sha256-{{css-hash}}'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>BLIP 如何读取图片 · RSInfra</title>
+<style>{{style}}</style>
+</head>
+<body>
+<header><div class="wrap line"><strong class="brand">RSInfra</strong><span>模型验证　/　BLIP Base</span><span id="origin"></span></div></header>
+<main class="wrap">
+<noscript>请允许本地 JavaScript。该页面无需联网。</noscript>
+<section class="intro">
+  <div><div class="kicker">CROSS-ATTENTION　/　RFC 0034</div><h1>同一句提示，换一张图</h1>
+    <div class="prompt">提示词 <code id="prompt"></code></div>
+    <p>两张图的第一个预测都是 <b>a</b>。此时末行 logits 已经不同，最大绝对差为 <b id="delta"></b>。再输入 a，模型才分别选出颜色。</p>
+  </div>
+  <div id="results">
+    <article><svg viewBox="0 0 320 256" role="img" aria-label="输入 A，白底红圆示意"><circle cx="160" cy="128" r="105" fill="#e82328"/></svg><small>A · 红圆</small><strong id="A"></strong></article>
+    <article><svg viewBox="0 0 320 256" role="img" aria-label="输入 B，白底蓝方块示意"><rect x="55" y="23" width="210" height="210" fill="#154aea"/></svg><small>B · 蓝方块</small><strong id="B"></strong></article>
+  </div>
+</section>
+<div class="line"><h2>逐步检查</h2><span class="muted">← → 切换步骤</span><button id="open">查看完整 MLIR</button></div>
+<nav id="steps" aria-label="执行步骤"></nav>
+<p id="explain" aria-live="polite"></p>
+<div class="grid">
+  <section class="panel"><div class="line"><h3>本步组批</h3><small id="count"></small></div>
+    <div id="requests" aria-label="按实际段顺序选择请求"></div>
+    <div id="frame"></div>
+    <details><summary>宿主与模型调用</summary><pre id="sites"></pre></details>
+  </section>
+  <section class="panel"><div class="line"><h3 id="selection"></h3><label>解码层 <select id="layer"></select></label></div>
+    <div id="paths"></div>
+    <div id="verdict" aria-live="polite"></div>
+    <details><summary>对照张量摘要</summary><div id="hashes"></div></details>
+    <details id="slice"><summary>当前层的 MLIR</summary><pre id="program"></pre></details>
+  </section>
+</div>
+<section class="notes">
+  <details><summary id="negativeTitle"></summary><div id="negative"></div></details>
+  <details><summary>模型、参考和数值边界</summary>
+  <p id="versions"></p><p>图形按原输入几何重绘。每个图像编码一次，记忆保存 12 层投影后的 K 和 V。每步的完整 logits、跨注意力层输出和提交后的语言 KV 都与独立 Transformers 按相同切分逐元素对照。此页重放验证记录，不运行模型。没有 GPU 采集。</p>
+  <p id="split"></p><pre id="files"></pre></details>
+</section>
+<footer>RSInfra · BLIP CPU 验证记录　/　同一进程内的独立分支</footer>
+</main>
+<dialog id="full"><div class="line"><label>阶段 <select id="stage"><option value="import">导入 · 模型</option><option value="bound" selected>绑定 · 模型</option><option value="state">状态 · 暂存对</option><option value="engine">引擎 · 宿主步骤</option></select></label><button id="close">关闭</button></div><p id="digest"></p><pre id="source" tabindex="0"></pre></dialog>
+<script type="application/json" id="data">{{data}}</script>
+<script>{{script}}</script>
+</body>
+</html>

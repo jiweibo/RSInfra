@@ -2,6 +2,8 @@
 
 [设计契约](../../docs/mlir-model-compiler.md) · [候选清单](../gate-candidate.json)
 
+[RFC 0034](../../docs/blip-memory.md) 的[双图示例](../blip/README.md)使用 `python3 -I -S examples/blip/replay.py --output build/blip.html --ir-dir build/blip-ir` 导出四份完整 MLIR。从仓库根目录运行，查看 `@encode` 的 24 块只读投影如何进入 `@extend`，以及哪些结果在 `@stage` 追加到语言状态。
+
 [RFC 0033](../../docs/ir-debugging.md) 的[离线示例](../ir-debug/README.md)可导出 34 份真实阶段 MLIR，用于核对 `@extend`、`@stage_private`、`@plan` 与 `@submit`。从仓库根目录运行 `python3 -I -S examples/qwen35/ir_debug.py --output build/ir-debug.html --ir-dir build/debug-ir`，在新建的 `build/debug-ir/0` 至 `3` 中分别查看。
 
 验证一件事：**同一模型调用点能否在不修改调用者的情况下接入另一个 MLIR 实现，并独立改变它的分块方式？**
