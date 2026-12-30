@@ -420,17 +420,21 @@ static LogicalResult verifyStreams(func::FuncOp fn) {
 // There is no SSA edge between processes. Each local index names a message
 // whose bytes, generation and grant are independently checked by the recipient.
 static LogicalResult verifyTransfer(func::FuncOp fn) {
+  bool image = tag(fn, "rsi.wire") == "qwen35.image@1";
   if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 1 ||
       fn.getNumResults() != 1 || !fn.getArgument(0).getType().isIndex() ||
-      !fn.getResultTypes()[0].isIndex() || tag(fn, "rsi.wire") != "qwen35.logical@1")
+      !fn.getResultTypes()[0].isIndex() || (!image && tag(fn, "rsi.wire") != "qwen35.logical@1"))
     return fn.emitError("invalid transfer entry");
-  auto layout = [&](StringRef width, StringRef banks) {
+  auto layout = [&](StringRef width, StringRef banks, bool contiguous = false) {
     auto rows = fn->getAttrOfType<IntegerAttr>(width);
     auto order = tag(fn, banks);
-    return rows && rows.getType().isInteger(64) && rows.getInt() >= 1 &&
-           rows.getInt() <= 64 && (order == "kv" || order == "vk");
+    if (!rows || !rows.getType().isInteger(64))
+      return false;
+    if (contiguous)
+      return rows.getInt() == 0 && order == "contiguous";
+    return rows.getInt() >= 1 && rows.getInt() <= 64 && (order == "kv" || order == "vk");
   };
-  if (!layout("rsi.prefill_rows", "rsi.prefill_order") ||
+  if (!layout("rsi.prefill_rows", "rsi.prefill_order", image) ||
       !layout("rsi.decode_rows", "rsi.decode_order"))
     return fn.emitError("invalid transfer layout");
   const StringRef sites[] = {"freeze", "prepare", "grant", "install", "retire"};
@@ -446,6 +450,11 @@ static LogicalResult verifyTransfer(func::FuncOp fn) {
         tag(call, "rsi.site") != sites[i] || tag(call, "rsi.effect") != effects[i] ||
         tag(call, "rsi.placement") != (i % 2 ? "decode" : "prefill"))
       return fn.emitError("invalid transfer dependency at ") << sites[i];
+    auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+    if (!decl || !decl.isExternal() || !decl->hasAttr("rsi.native") ||
+        tag(decl, "rsi.impl") != ("pd." + sites[i]).str() ||
+        tag(decl, "rsi.contract") != ("transfer." + sites[i] + "@1").str())
+      return fn.emitError("invalid transfer import at ") << sites[i];
     message = call.getResult(0);
   }
   auto ret = dyn_cast<func::ReturnOp>(&*it);
@@ -495,7 +504,9 @@ static LogicalResult verifyGraph(func::FuncOp fn, bool prepare) {
       return value && value.getType().isInteger(64) && value.getInt() >= 1 && value.getInt() <= upper;
     };
     auto order = tag(fn, "rsi.bank_order");
-    if (!bounded("rsi.capacity", 64) || !bounded("rsi.warmup", 16) ||
+    bool image = tag(fn, "rsi.model") == "qwen35.image_extend@1";
+    if ((!image && fn->hasAttr("rsi.model")) || !bounded("rsi.capacity", image ? 128 : 64) ||
+        !bounded("rsi.warmup", 16) ||
         !bounded("rsi.page_rows", 64) || (order != "kv" && order != "vk"))
       return fn.emitError("invalid graph layout or warmup");
   }

@@ -84,6 +84,11 @@ if __name__ == "__main__":
     run(graph.replace("@wait(%done)", "@wait(%s6)"), "broken graph dependency")
     run(graph.replace("rsi.warmup = 3", "rsi.warmup = 0"), "invalid graph layout")
     run(graph.replace("cuda.segment", "cuda.context"), "invalid graph import")
+    large = graph.replace("rsi.capacity = 16", 'rsi.model = "qwen35.image_extend@1", rsi.capacity = 128')
+    run(run(large))
+    run(large.replace("128 : i64", "129 : i64"), "invalid graph layout")
+    run(large.replace("image_extend", "packed_extend"), "invalid graph layout")
+    run(graph.replace("rsi.capacity = 16", "rsi.capacity = 65"), "invalid graph layout")
     spec = (FIXTURES / "speculate.mlir").read_text()
     run(run(spec))
     run(spec.replace("@score(%target,", "@score(%draft,"), "broken round dependency")
@@ -95,6 +100,17 @@ if __name__ == "__main__":
     run(transfer.replace("@install(%permit)", "@install(%ready)"), "invalid transfer dependency")
     run(transfer.replace('"decode"', '"prefill"', 1), "invalid transfer dependency at prepare")
     run(transfer.replace("rsi.decode_rows = 2", "rsi.decode_rows = 0"), "invalid transfer layout")
+    bridge = (FIXTURES / "media-transfer.mlir").read_text()
+    run(run(bridge))
+    for old, new, why in [
+        ("qwen35.image@1", "qwen35.logical@1", "invalid transfer layout"),
+        ("prefill_rows = 0", "prefill_rows = 4", "invalid transfer layout"),
+        ("contiguous", "kv", "invalid transfer layout"),
+        ("pd.prepare", "pd.grant", "invalid transfer import at prepare"),
+        ("@install(%permit)", "@install(%ready)", "invalid transfer dependency at grant"),
+        ("return %receipt", "return %ack", "invalid transfer dependency at retire"),
+    ]:
+        run(bridge.replace(old, new), why)
     streams = (FIXTURES / "streams.mlir").read_text()
     run(run(streams))
     run(streams.replace("%writes, %done)", "%writes, %read)"), "broken stream dependency at stage")
