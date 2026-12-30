@@ -201,6 +201,33 @@ class Checkpoints(unittest.TestCase):
         equal_slots(self.saved, self.db.snapshot(self.parent.view))
         self.assertFalse(self.db._writers or self.db._busy or self.s.pending)
 
+    def test_rebound_pool_cannot_publish_a_local_checkpoint(self):
+        db, s = self.db, self.s
+        refs = db.refs.copy()
+        original = db.pool
+
+        def reject():
+            with self.assertRaisesRegex(ValueError, "rebound pool"):
+                s.branch("B", self.ids, self.cuts)
+            with self.assertRaisesRegex(ValueError, "rebound pool"):
+                self.restore()
+            self.assertIs(db.view("R"), self.empty)
+            self.assertIs(s.current("R").view, self.empty)
+            self.assertNotIn("B", db._current)
+            self.assertFalse(s._restored)
+            self.assertEqual(db.refs, refs)
+
+        # First change the tensor while retaining the address, then change only the address.
+        with patch.object(db, "pool", original.view_as(original)):
+            reject()
+        backing = original.detach()
+        try:
+            original.set_(torch.zeros_like(original))
+            reject()
+        finally:
+            original.set_(backing)
+        equal_slots(db.snapshot(self.restore().view), self.saved)
+
     def test_stale_plan_and_numeric_identity(self):
         with patch.object(self.s.plan, "version", ()), self.assertRaisesRegex(ValueError, "stale plan"):
             self.restore()

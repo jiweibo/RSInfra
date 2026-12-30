@@ -151,7 +151,16 @@ class PagedStore(Store):
         image, size = self._pins[token]
         return size == length and self._complete_image(image, length)
 
+    def _check_pool(self):
+        self.validate_layout()
+        require(
+            not self._poisoned and self.pool is self._pool[0] and self.pool.data_ptr() == self._pool[1],
+            "unavailable or rebound pool",
+        )
+
     def _complete_image(self, image, length):
+        # A cache hit or local restore may publish without issuing a gather first.
+        self._check_pool()
         if len(image.fixed) != len(self.model.schema):
             return False
         rows = (length + self.page_rows - 1) // self.page_rows
@@ -235,15 +244,11 @@ class PagedStore(Store):
             yield from (v for v in image.fixed if v is not None)
 
     def _transfer(self, table, start, end, values, *, private=None):
-        self.validate_layout()
+        self._check_pool()
         require(0 <= start <= end <= len(table) * self.page_rows, "outside page table")
         ids = tuple(self._validate(p) for p in table)
         require(len(set(ids)) == len(ids), "aliased physical pages")
         write = private is not None
-        require(
-            not self._poisoned and self.pool is self._pool[0] and self.pool.data_ptr() == self._pool[1],
-            "unavailable or rebound pool",
-        )
         if write:
             grant = self._writers.get(id(private))
             require(
