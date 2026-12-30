@@ -11,6 +11,7 @@ from pathlib import Path
 
 import model_ir
 import resources
+import state_boundary as boundary
 import torch
 from packed_model import check_slots, require, slot_specs
 
@@ -68,20 +69,58 @@ class Store:
 
     def __init__(self, model):
         self.model = model
+        self._issuer = model
+        self.slots = boundary.names(model)
+        # Only the plain contiguous Store opens text directly. Paged Session and
+        # image stores already retain their own committed histories.
+        self._text = {}
         self._current = {}
         self._busy = set()
         self._poisoned = False
         self._empty = tuple(
-            torch.zeros(shape, dtype=dtype, device=model.device)
-            for shape, dtype in slot_specs(model.c, 1, 0)
+            torch.zeros(shape, dtype=dtype, device=model.device) for shape, dtype in slot_specs(model.c, 1, 0)
         )
 
     def open(self, seq, *, branch=None):
         require(type(seq) is str and seq and seq not in self._current, "duplicate or empty sequence")
         values = self._values(branch) if branch is not None else self._empty
+        prefix = boundary.Boundary(self._text_identity(), (), (), (0,))
+        if branch is not None and branch.length:
+            prefix = self.checkpoint(branch)
         view = View(seq, length=branch.length if branch is not None else 0)
+        self._text[seq] = prefix
         self._current[seq] = (view, values)
         return view
+
+    def _text_identity(self):
+        return (
+            self.model.digest,
+            self.model.generation,
+            self.model.contract,
+            torch.get_float32_matmul_precision(),
+        )
+
+    def checkpoint(self, view):
+        """Inspect a committed dense checkpoint. Only the actual view can authorize a branch."""
+        values = self._values(view)
+        require(view.seq in self._text, "not a dense text checkpoint")
+        check_slots(self.model.c, self.model.device, values, 1, view.length)
+        saved = self._text[view.seq]
+        expected = replace(saved, identity=self._text_identity(), position=(view.length,))
+        saved.check(self.slots, view.length, expected=expected, ready=not self._poisoned)
+        return saved
+
+    def complete(self, end):
+        exact, _, _ = boundary.resolve(
+            self.slots,
+            boundary.terminal(self.slots, end),
+            0,
+            end,
+            same=self.slots == boundary.names(self.model),
+            ready=not self._poisoned,
+            readout=True,
+        )
+        return exact
 
     def view(self, seq):
         return self._current[seq][0]
@@ -92,9 +131,12 @@ class Store:
         return current is not None and current[0] is view
 
     def _check_view(self, view):
+        require(self.model is self._issuer, "foreign state issuer")
         self.model.check_identity()
         require(not self._poisoned, "device completion failed")
         require(self.is_current(view), "stale or foreign snapshot")
+        if view.seq in self._text:
+            require(self._text[view.seq].identity == self._text_identity(), "stale text binding")
         live = self.view(view.seq)
         resources.permit("state", view.epoch, live.epoch, 0, view.length, live.length)
 
@@ -137,6 +179,7 @@ class Batch:
         self._active = self._used = False
         self._pending = None
         self._deltas = {}
+        self._text = {}
         self._ready = False
         self.workspace = None
 
@@ -175,6 +218,7 @@ class Batch:
         if self.store._poisoned:
             return
         self._deltas.clear()
+        self._text.clear()
         self._pending = self._bases = self._inputs = self._parameters = None
         self._active, self._used = False, True
         self.store._busy.difference_update(self._names)
@@ -243,10 +287,35 @@ class Batch:
                 else:
                     values.append(new[i : i + 1].clone())
             end = view.length + r - l
+            if view.seq in self.store._text:
+                base = self.store._text[view.seq]
+                self._text[view] = replace(
+                    base,
+                    tokens=base.tokens + self.frame.tokens[l:r],
+                    cuts=base.cuts + (r - l,),
+                    position=(end,),
+                )
             check_slots(model.c, model.device, values, 1, end)
             deltas.append((object(), (view, end, tuple(values))))
         self._deltas = dict(deltas)
         return tuple(self._deltas)
+
+    def recovery(self, view, delta, target, *, readout, replay=False):
+        require(self._active and delta in self._deltas, "unknown or consumed delta")
+        owner, end, _ = self._deltas[delta]
+        require(owner is view, "cross-sequence delta")
+        # _prepare checked every declared tensor before issuing this particular delta.
+        schema = self.store.slots
+        return boundary.resolve(
+            schema,
+            boundary.terminal(schema, end),
+            view.length,
+            target,
+            same=self.store.is_current(view) and schema == boundary.names(self.store.model),
+            ready=self._ready and not self.store._poisoned,
+            readout=readout,
+            replay=replay,
+        )
 
     def validate(self, view, delta, keep_until):
         require(self._active and delta in self._deltas, "unknown or consumed delta")
@@ -257,7 +326,8 @@ class Batch:
             return
         self.store._check_view(view)
         require(type(keep_until) is int and view.length < keep_until <= end, "outside lease")
-        require(keep_until == end, "missing GDN checkpoint, discard and replay accepted inputs")
+        exact, _, _ = self.recovery(view, delta, keep_until, readout=True)
+        require(exact and keep_until == end, "missing GDN checkpoint, discard and replay accepted inputs")
 
     def finish(self, view, delta, keep_until):
         self.validate(view, delta, keep_until)
@@ -265,6 +335,8 @@ class Batch:
         if keep_until is None:
             return None
         updated = self.advance(view, end)
+        if view in self._text:
+            self.store._text[view.seq] = self._text[view]
         self.store._current[view.seq] = (updated, values)
         return updated
 

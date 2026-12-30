@@ -191,17 +191,30 @@ class Engine:
         batch, deltas = self._objects[ready]
         items = self._objects[work]
         choices = []
-        for item, (l, r) in zip(items, pairwise(frame.segments), strict=True):
+        for item, (l, r), delta in zip(items, pairwise(frame.segments), deltas, strict=True):
             rows = [i for i, row in enumerate(frame.readouts) if l <= row < r]
             selected = scores[rows]
             end = item.view.length + r - l
             keep = None if discard else end
             if item.ticket is not None:
                 require(not discard and self._decide is not None, "missing trial verifier")
+                expected = (r - 1,) if item.ticket.replay else tuple(range(l, r))
+                require(tuple(frame.readouts[i] for i in rows) == expected, "wrong trial readout rows")
                 proposal = self._decide(item, selected.clone())
                 keep = acceptance.verify(
                     item.ticket, item, selected, proposal, self.store.view(item.view.seq) is not item.view
                 )
+                if proposal.accepted:
+                    # Only the committed root may supply a zero-acceptance correction.
+                    # A readout inside a longer trial is not a proof for the shorter cut.
+                    target = item.view.length + proposal.accepted
+                    exact, retry, resolved = batch.recovery(
+                        item.view, delta, target, readout=target == end, replay=item.ticket.can_replay
+                    )
+                    require(
+                        (exact, retry, resolved) == (proposal.publish, bool(proposal.replay), proposal.end),
+                        "trial recovery mismatch",
+                    )
             elif not discard and self._decide is not None:
                 keep = self._decide(item, selected.clone())
             require(
