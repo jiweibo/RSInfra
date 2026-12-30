@@ -1107,6 +1107,8 @@ static LogicalResult verifyImageEntry(func::FuncOp fn) {
 }
 
 // A same-shaped dot matrix must never bypass visibility on its way to the values.
+#include "verify-blip.inc"
+
 // Native leaves are trusted read-only contracts. Their inputs may not be cast,
 // returned as memory, passed through other calls or projected into a second use.
 static LogicalResult verifyCross(func::FuncOp fn) {
@@ -1336,6 +1338,9 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     if (failed(verifyResources(fn)) ||
         (contract == "qwen35.image_extend@1" && failed(verifyImageEntry(fn))) ||
         failed(verifyDecoderInputs(fn)))
+      return failure();
+  } else if (contract == "blip.image_encode@1" || contract == "blip.memory_extend@1") {
+    if (failed(verifyBlip(fn, contract == "blip.image_encode@1")))
       return failure();
   } else if (contract == "media.cross@1") {
     if (failed(verifyCross(fn)))
