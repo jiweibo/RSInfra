@@ -697,14 +697,114 @@ static LogicalResult verifyStorage(func::FuncOp entry, bool gather) {
 
 // The tensor shapes alone cannot distinguish token IDs from image destinations.
 // The encoder is a separate pure entry whose output may also come from a cache.
+// RFC 0029. Only check actual input uses after the family resource checks.
+// For example, a valid readout vector has the same type as a segment table.
+static func::CallOp singleConsumer(Value value, StringRef callee, StringRef site,
+                                   unsigned operand) {
+  if (!value.hasOneUse())
+    return {};
+  auto &use = *value.getUses().begin();
+  auto call = dyn_cast<func::CallOp>(use.getOwner());
+  if (!call || use.getOperandNumber() != operand || call.getCallee() != callee ||
+      tag(call, "rsi.site") != site)
+    return {};
+  return call;
+}
+
+static LogicalResult verifyDecoderInputs(func::FuncOp fn) {
+  auto contract = tag(fn, "rsi.contract");
+  bool images = contract == "qwen35.image_extend@1";
+  bool routed = contract == "qwen35.packed_extend@2";
+  bool neox = contract == "neox.packed_extend@1";
+  if (fn.getName() != "extend" || fn.getNumArguments() < (images ? 8u : 5u))
+    return fn.emitError("incomplete decoder inputs");
+  const StringRef names[] = {"tokens", "positions", "segments", "readouts", "past_splits"};
+  for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+    auto name = fn.getArgAttrOfType<StringAttr>(i, "rsi.input");
+    if (i >= 5) {
+      if (name && !(images && i < 8) && !(routed && i + 2 == fn.getNumArguments()))
+        return fn.emitError("unexpected decoder input at ") << i;
+      continue;
+    }
+    auto type = dyn_cast<RankedTensorType>(fn.getArgument(i).getType());
+    if (!name || name.getValue() != names[i] || !type || type.getRank() != 1 ||
+        !type.isDynamicDim(0) || !type.getElementType().isSignlessInteger(i == 2 || i == 3 ? 32 : 64))
+      return fn.emitError("wrong decoder field ") << names[i];
+  }
+  if (!singleConsumer(fn.getArgument(0), "embed", "embedding", 0))
+    return fn.emitError("wrong token consumer");
+  // On the image ABI the causal vector is checked by the host. Only axes feed M-RoPE.
+  if (images ? !fn.getArgument(1).use_empty()
+             : !singleConsumer(fn.getArgument(1), "rope", "text_positions", 0))
+    return fn.emitError("wrong position consumer");
+  auto select = singleConsumer(fn.getArgument(3), "select", "readout", 1);
+  if (!select || select.getNumOperands() != 2 || select.getNumResults() != 1)
+    return fn.emitError("wrong readout consumer");
+  auto source = select.getOperand(0).getDefiningOp<func::CallOp>();
+  auto ret = cast<func::ReturnOp>(fn.front().getTerminator());
+  auto result = ret.getOperand(0);
+  auto scores = dyn_cast<RankedTensorType>(result.getType());
+  if (!source || !scores || scores.getRank() != 2 || !scores.isDynamicDim(0) ||
+      scores.getDimSize(1) < 1 ||
+      !(neox ? scores.getElementType().isF32() : scores.getElementType().isBF16()))
+    return fn.emitError("wrong readout source or logits type");
+  if (neox) {
+    if (source.getCallee() != "head" || result != select.getResult(0))
+      return fn.emitError("expected NeoX readout after head");
+  } else {
+    auto head = singleConsumer(select.getResult(0), "head", "tied_head", 0);
+    if (!head || head.getNumResults() != 1 || result != head.getResult(0) ||
+        tag(source, "rsi.site") != "final_norm")
+      return fn.emitError("expected Qwen readout before tied head");
+  }
+  return success();
+}
+
+static LogicalResult verifyEncoderInputs(func::FuncOp fn) {
+  if (fn.getName() != "encode" || !fn.getBody().hasOneBlock() ||
+      fn.getNumArguments() < 2 || fn.getNumResults() != 1)
+    return fn.emitError("incomplete encoder signature");
+  auto pixels = fn.getArgument(0), grid = fn.getArgument(1);
+  auto patches = dyn_cast<RankedTensorType>(pixels.getType());
+  auto thw = dyn_cast<RankedTensorType>(grid.getType());
+  auto features = dyn_cast<RankedTensorType>(fn.getResultTypes()[0]);
+  auto matrix = [](RankedTensorType t) {
+    return t && t.getRank() == 2 && t.isDynamicDim(0) && t.getDimSize(1) > 0;
+  };
+  if (!matrix(patches) || !patches.getElementType().isF32() || !matrix(thw) ||
+      !thw.getElementType().isSignlessInteger(64) || thw.getDimSize(1) != 3 ||
+      !matrix(features) || !features.getElementType().isBF16())
+    return fn.emitError("wrong encoder tensor type");
+  llvm::StringSet<> names;
+  for (unsigned i = 0; i < fn.getNumArguments(); ++i) {
+    auto role = fn.getArgAttrOfType<StringAttr>(i, i < 2 ? "rsi.input" : "rsi.weight");
+    if (!role || fn.getArgAttrDict(i).size() != 1 || role.getValue().empty() ||
+        (i == 0 && role.getValue() != "patches") || (i == 1 && role.getValue() != "grid_thw") ||
+        !names.insert(role.getValue()).second)
+      return fn.emitError("invalid encoder role at ") << i;
+  }
+  auto patch = singleConsumer(pixels, "patch", "vision.patch", 0);
+  auto ret = dyn_cast<func::ReturnOp>(fn.front().getTerminator());
+  if (!patch || patch.getNumOperands() < 2 || patch.getOperand(1) != grid || !ret)
+    return fn.emitError("wrong encoder inputs");
+  for (auto &use : grid.getUses()) {
+    auto call = dyn_cast<func::CallOp>(use.getOwner());
+    if (!call || (call != patch && (call.getCallee() != "vision_attention" || use.getOperandNumber() != 3)))
+      return fn.emitError("wrong grid consumer");
+  }
+  auto merge = ret.getOperand(0).getDefiningOp<func::CallOp>();
+  if (!merge || merge.getCallee() != "merge" || tag(merge, "rsi.site") != "vision.merger")
+    return fn.emitError("wrong feature producer");
+  return success();
+}
+
 static LogicalResult verifyImageEntry(func::FuncOp fn) {
-  const StringRef inputs[] = {"tokens", "positions", "segments", "readouts",
-                              "past_splits", "axes", "image_rows", "features"};
+  const StringRef inputs[] = {"axes", "image_rows", "features"};
   if (fn.getNumArguments() < 8)
     return fn.emitError("missing image operands");
-  for (unsigned i = 0; i < 8; ++i) {
+  for (unsigned i = 5; i < 8; ++i) {
     auto name = fn.getArgAttrOfType<StringAttr>(i, "rsi.input");
-    if (!name || name.getValue() != inputs[i])
+    if (!name || name.getValue() != inputs[i - 5])
       return fn.emitError("unexpected image operand at ") << i;
   }
   auto axes = dyn_cast<RankedTensorType>(fn.getArgument(5).getType());
@@ -760,11 +860,21 @@ static LogicalResult verifyCross(func::FuncOp fn) {
   if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 4 ||
       fn.getNumResults() != 2 || fn.getName() != "cross")
     return fn.emitError("invalid visual memory signature");
+  Builder b(fn.getContext());
+  constexpr int64_t any = ShapedType::kDynamic;
+  auto queryType = RankedTensorType::get({any, 2}, b.getF32Type());
+  const Type types[] = {queryType, RankedTensorType::get({any, 4}, b.getF32Type()),
+                        RankedTensorType::get({any, any}, b.getI1Type()),
+                        RankedTensorType::get({any}, b.getI64Type())};
+  if (fn.getResultTypes()[0] != queryType ||
+      fn.getResultTypes()[1] != RankedTensorType::get({any, any}, b.getF32Type()))
+    return fn.emitError("wrong memory result types");
   const StringRef roles[] = {"queries", "read_only_memory", "visible", "readouts"};
   for (unsigned i = 0; i < 4; ++i) {
     auto role = fn.getArgAttrOfType<StringAttr>(i, "rsi.input");
-    if (!role || role.getValue() != roles[i])
-      return fn.emitError("unexpected visual memory role");
+    if (!role || role.getValue() != roles[i] || fn.getArgAttrDict(i).size() != 1 ||
+        fn.getArgument(i).getType() != types[i])
+      return fn.emitError("unexpected visual memory role or type");
   }
   auto it = fn.front().begin();
   auto expect = [&](StringRef callee, StringRef contract, Value x, Value y) -> Value {
@@ -848,14 +958,29 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
   if ((contract == "storage.gather@1" || contract == "storage.scatter@1") &&
       failed(verifyStorage(fn, contract == "storage.gather@1")))
     return failure();
-  if ((contract == "neox.packed_extend@1" || contract == "qwen35.packed_extend@1" ||
-       contract == "qwen35.packed_extend@2" || contract == "qwen35.image_extend@1") &&
-      failed(verifyResources(fn)))
-    return failure();
-  if (contract == "media.cross@1" && failed(verifyCross(fn)))
-    return failure();
-  if (contract == "qwen35.image_extend@1" && failed(verifyImageEntry(fn)))
-    return failure();
+  if (contract == "model.segment@1" &&
+      (fn.getName() != "segment" || !fn.getBody().hasOneBlock() || fn.getNumArguments() != 4 ||
+       !llvm::all_of(fn.getArgumentTypes(), [](Type t) { return t.isIndex(); }) ||
+       fn.getNumResults() != 2 || !fn.getResultTypes()[0].isIndex() ||
+       !fn.getResultTypes()[1].isSignlessInteger(1)))
+    return fn.emitError("invalid model segment signature");
+  bool decoder = contract == "neox.packed_extend@1" || contract == "qwen35.packed_extend@1" ||
+                 contract == "qwen35.packed_extend@2" || contract == "qwen35.image_extend@1";
+  if (decoder) {
+    if (failed(verifyResources(fn)) ||
+        (contract == "qwen35.image_extend@1" && failed(verifyImageEntry(fn))) ||
+        failed(verifyDecoderInputs(fn)))
+      return failure();
+  } else if (contract == "media.cross@1") {
+    if (failed(verifyCross(fn)))
+      return failure();
+  } else if (contract == "qwen35.image_encode@1") {
+    if (failed(verifyEncoderInputs(fn)))
+      return failure();
+  } else if ((fn.getName() == "extend" || fn.getName() == "encode" || fn.getName() == "cross") &&
+             fn.getNumArguments() && fn.getArgAttr(0, "rsi.input")) {
+    return fn.emitError("unknown model input contract");
+  }
   if ((contract == "graph.prepare@1" || contract == "graph.submit@1") &&
       failed(verifyGraph(fn, contract == "graph.prepare@1")))
     return failure();
