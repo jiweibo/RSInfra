@@ -6,6 +6,7 @@
 
 | 文件 | 角色 |
 |---|---|
+| [model-input.mlir](model-input.mlir) | [RFC 0029](../../docs/model-input.md) 的语言与查询段位置规则。用 [input_demo.py](../qwen35/input_demo.py) 导出五个入口、绑定副本和实际消费者。 |
 | [decoder-layer.mlir](decoder-layer.mlir) | 一个 Qwen2 风格单层的结构样例。`mlp.gate_mul` 调用 `@silu_mul`；其他私有声明未实现。 |
 | [silu-mul.mlir](silu-mul.mlir) | 独立的实现，处理 `bf16[P,37888] → bf16[P,18944]`，输入按 `[gate \| up]` 排列。 |
 | [tile-silu.mlir](tile-silu.mlir) | 独立的 Transform dialect 模块。在 `@silu_mul` 内匹配 `linalg.generic`，沿列切成 128 宽，保留动态行数。 |
