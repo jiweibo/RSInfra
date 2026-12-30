@@ -1,6 +1,8 @@
 # RSInfra：可持续自优化的推理引擎
 
-[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0031 · 状态交接与恢复](docs/state-transfer.md)通过一次试算 4 项、只接受 2 项的实例，说明哪些状态能恢复、何时重放、谁有权继续写。参见[三项 P0 联合验收清单](docs/ir-specification.md#三项-p0-联合验收清单)。
+[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0032 · Lowering Pipeline](docs/lowering-pipeline.md) 跟踪同一份语义 IR 的两种计划，说明如何核对选中的 MLP、私有状态写入与真实设备调用。可用[无权重示例](examples/qwen35/lowering_demo.py)重放，或用[离线检查器](examples/qwen35/check_lowering.py)复核阶段和来源。
+
+[RFC 0031 · 状态交接与恢复](docs/state-transfer.md)通过一次试算 4 项、只接受 2 项的实例，说明哪些状态能恢复、何时重放、谁有权继续写。参见[三项 P0 联合验收清单](docs/ir-specification.md#三项-p0-联合验收清单)。
 
 [RFC 0030 · Resource 与 Effect](docs/resource-effects.md) 从两个问题说明执行时的权限检查。已提交的页只剩一个持有者时，谁能写入？原请求取消后，哪一个读者决定特征何时可以回收？
 

@@ -2,6 +2,8 @@
 
 静态图文输入沿用下文的固定快照。另取同一版本的 `preprocessor_config.json`，按 [RFC 0025 的 CPU 和单卡命令](../../docs/image-language.md#6-可复制的命令) 构图、执行和检查。原有文本 `@1`、`@2` 入口继续用于下面的验证。
 
+[RFC 0032](../../docs/lowering-pipeline.md) 跟踪 Model、State 和 Engine 程序到真实调用的转换。运行 `uv run --no-project --python 3.12 examples/qwen35/lowering_demo.py --output build/lowering-demo` 可得到两份布局和实现不同的计划。给新输出目录追加 `--replay build/lowering-demo` 可重建并逐步对照。另见[离线检查](check_lowering.py)、[真实文本](verify_lowering.py)和[图文交接](verify_media_transfer.py)。
+
 [RFC 0031](../../docs/state-transfer.md) 说明前缀、快照分支、检查点恢复与跨进程交接。运行 `uv run --no-project --python 3.12 examples/qwen35/state_demo.py --output build/state-demo` 可从一次真实的 4 项试算中导出恢复调用变换前后的 MLIR 和结果。另见[无权重反例](test_state_transfer.py)与[真实模型恢复](verify_recovery.py)。
 
 [RFC 0030](../../docs/resource-effects.md) 说明资源读写、借用与完成。运行 `uv run --no-project --python 3.12 examples/qwen35/resource_demo.py --output build/resource-demo` 可在新目录导出绑定前后的 MLIR 和一次 CPU 执行记录。[专项测试](test_resources.py)覆盖间接写入、视图别名、旧代次、分支、拒绝、恢复和工作区复用。

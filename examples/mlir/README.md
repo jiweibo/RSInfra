@@ -6,6 +6,7 @@
 
 | 文件 | 角色 |
 |---|---|
+| [private-stage.mlir](private-stage.mlir) | [RFC 0032](../../docs/lowering-pipeline.md) 的两组私有写入示例。用[双计划例程](../qwen35/lowering_demo.py)从实际模型返回值生成完整程序，核对 VK 顺序和逻辑结果来源。 |
 | [state-recovery.mlir](state-recovery.mlir) | [RFC 0031](../../docs/state-transfer.md) 的共同终点、读出与重放判定。[示例](../qwen35/state_demo.py)捕获真实调用，内联后复核返回值。 |
 | [resources.mlir](resources.mlir) | [RFC 0030](../../docs/resource-effects.md) 的代次、范围和权限判定，以及经由函数调用和子视图读取特征的程序。可用 `mlir-opt --inline --canonicalize --cse` 变换后重新验证。 |
 | [model-input.mlir](model-input.mlir) | [RFC 0029](../../docs/model-input.md) 的语言与查询段位置规则。用 [input_demo.py](../qwen35/input_demo.py) 导出五个入口、绑定副本和实际消费者。 |
