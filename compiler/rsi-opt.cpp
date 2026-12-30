@@ -678,6 +678,55 @@ static LogicalResult verifyStorage(func::FuncOp entry, bool gather) {
   return success();
 }
 
+// The tensor shapes alone cannot distinguish token IDs from image destinations.
+// The encoder is a separate pure entry whose output may also come from a cache.
+static LogicalResult verifyImageEntry(func::FuncOp fn) {
+  const StringRef inputs[] = {"tokens", "positions", "segments", "readouts",
+                              "past_splits", "axes", "image_rows", "features"};
+  if (fn.getNumArguments() < 8)
+    return fn.emitError("missing image operands");
+  for (unsigned i = 0; i < 8; ++i) {
+    auto name = fn.getArgAttrOfType<StringAttr>(i, "rsi.input");
+    if (!name || name.getValue() != inputs[i])
+      return fn.emitError("unexpected image operand at ") << i;
+  }
+  auto axes = dyn_cast<RankedTensorType>(fn.getArgument(5).getType());
+  auto rows = dyn_cast<RankedTensorType>(fn.getArgument(6).getType());
+  auto features = dyn_cast<RankedTensorType>(fn.getArgument(7).getType());
+  if (!axes || axes.getRank() != 2 || axes.getDimSize(0) != 3 || !axes.isDynamicDim(1) ||
+      !axes.getElementType().isInteger(64) || !rows || rows.getRank() != 1 ||
+      !rows.isDynamicDim(0) || !rows.getElementType().isInteger(64) || !features ||
+      features.getRank() != 2 || !features.isDynamicDim(0) || features.getDimSize(1) < 1 ||
+      !features.getElementType().isBF16())
+    return fn.emitError("invalid image row or position type");
+  func::CallOp embed, inject, rope, first;
+  for (auto call : fn.front().getOps<func::CallOp>()) {
+    auto site = tag(call, "rsi.site");
+    if (site == "embedding") embed = call;
+    if (site == "image_injection") inject = call;
+    if (site == "image_positions") rope = call;
+    if (site == "decoder.layers[0].input_norm") first = call;
+  }
+  if (!embed || embed.getNumResults() != 1 || !embed.getResult(0).hasOneUse() ||
+      !inject || inject.getCallee() != "inject" || inject.getNumOperands() != 3 ||
+      inject.getNumResults() != 1 || inject.getResult(0).getType() != features ||
+      inject.getOperand(0) != embed.getResult(0) || embed.getResult(0).getType() != features ||
+      inject.getOperand(1) != fn.getArgument(6) || inject.getOperand(2) != fn.getArgument(7) ||
+      !fn.getArgument(6).hasOneUse() || !fn.getArgument(7).hasOneUse() ||
+      !first || first.getNumOperands() != 3 || first.getOperand(0) != inject.getResult(0))
+    return fn.emitError("invalid image injection provenance");
+  if (!rope || rope.getCallee() != "mrope" || rope.getNumOperands() != 1 ||
+      rope.getOperand(0) != fn.getArgument(5) || !fn.getArgument(5).hasOneUse() ||
+      rope.getNumResults() != 2)
+    return fn.emitError("invalid image position source");
+  for (auto call : fn.front().getOps<func::CallOp>())
+    if (call.getCallee() == "full_attention" &&
+        (call.getNumOperands() < 7 || call.getOperand(5) != rope.getResult(0) ||
+         call.getOperand(6) != rope.getResult(1)))
+      return call.emitOpError("wrong image rotary coordinates");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
@@ -686,8 +735,10 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
       failed(verifyStorage(fn, contract == "storage.gather@1")))
     return failure();
   if ((contract == "neox.packed_extend@1" || contract == "qwen35.packed_extend@1" ||
-       contract == "qwen35.packed_extend@2") &&
+       contract == "qwen35.packed_extend@2" || contract == "qwen35.image_extend@1") &&
       failed(verifyResources(fn)))
+    return failure();
+  if (contract == "qwen35.image_extend@1" && failed(verifyImageEntry(fn)))
     return failure();
   if ((contract == "graph.prepare@1" || contract == "graph.submit@1") &&
       failed(verifyGraph(fn, contract == "graph.prepare@1")))
