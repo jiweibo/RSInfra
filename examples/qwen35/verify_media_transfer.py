@@ -518,9 +518,9 @@ def run(path, config, device, output, *, profile=False, replay=None, lowering=No
     first, memory, payload = send_memory(device)
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe()
-    worker = context.Process(
-        target=decode, args=(path, config, device, output, intent, alternate, memory, child, profile, lowering)
-    )
+    # Keep the existing spawn ABI when a previous-version decode peer reads the packet.
+    args = (path, config, device, output, intent, alternate, memory, child, profile)
+    worker = context.Process(target=decode, args=args if lowering is None else (*args, lowering))
     worker.start()
     child.close()
     try:
