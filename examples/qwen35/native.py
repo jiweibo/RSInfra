@@ -46,8 +46,8 @@ def attention(
     if slot is None:
         k, v = torch.cat((past_k, k), 2), torch.cat((past_v, v), 2)
     else:
-        # Only the private single-row decode plan borrows mutable storage. The
-        # device index is also the RoPE position, so it changes on every replay.
+        # Only the private single-row decode plan borrows mutable storage.
+        # This is the causal row, independent of the supplied rotary phase.
         k = past_k.index_copy_(2, slot, k)
         v = past_v.index_copy_(2, slot, v)
     context = core(q, k, v).transpose(1, 2)
