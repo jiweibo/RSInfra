@@ -1,6 +1,8 @@
 # RSInfra：可持续自优化的推理引擎
 
-[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0030 · Resource 与 Effect](docs/resource-effects.md) 从两个问题说明执行时的权限检查。已提交的页只剩一个持有者时，谁能写入？原请求取消后，哪一个读者决定特征何时可以回收？
+[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0031 · 状态交接与恢复](docs/state-transfer.md)通过一次试算 4 项、只接受 2 项的实例，说明哪些状态能恢复、何时重放、谁有权继续写。参见[三项 P0 联合验收清单](docs/ir-specification.md#三项-p0-联合验收清单)。
+
+[RFC 0030 · Resource 与 Effect](docs/resource-effects.md) 从两个问题说明执行时的权限检查。已提交的页只剩一个持有者时，谁能写入？原请求取消后，哪一个读者决定特征何时可以回收？
 
 [RFC 0029 · Model IR 与多模态输入](docs/model-input.md)从同一批 64 行特征出发，说明模型怎样区分 71 行注入和 7 行查询，以及如何检查输入和真实 SSA 消费者。
 
