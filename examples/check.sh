@@ -12,7 +12,7 @@ case ${1:-cpu} in
     done
     if [[ -n ${RSI_OPT:-} ]]; then
       uv run --no-project --python 3.12 examples/mlir/demo.py --rsi-opt "$RSI_OPT"
-      for fixture in attend-append packed-extend stage-pair engine-step storage schedule plan prefix-spec lora-merge streams transfer speculate cuda-plan moe composition distributed model-input resources image-layout media cross-attention media-schedule media-step media-transfer; do
+      for fixture in attend-append packed-extend stage-pair engine-step storage schedule plan prefix-spec lora-merge streams transfer speculate cuda-plan moe composition distributed model-input resources state-recovery image-layout media cross-attention media-schedule media-step media-transfer; do
         "$RSI_OPT" "examples/mlir/$fixture.mlir" \
           '--pass-pipeline=builtin.module(rsi-verify-program,canonicalize,cse,rsi-verify-program)' -o /dev/null
       done

@@ -42,6 +42,19 @@ if __name__ == "__main__":
         ("return %result", "return %done", "expected retired media receipt"),
     ]:
         run(media.replace(old, new), why)
+    recovery = (FIXTURES / "state-recovery.mlir").read_text()
+    run(run(recovery))
+    for old, new, reason in [
+        ("state.recover@1", "state.recover@2", "invalid recovery ABI"),
+        ("%same, %ready", "%same, %same", "incomplete recovery guard"),
+        ("%range, %readout", "%range, %ready", "incomplete recovery guard"),
+        ("ule, %target, %last", "ule, %target, %first", "incomplete recovery guard"),
+        ("%more, %can_replay", "%more, %readout", "incomplete recovery guard"),
+        ("%covered, %yes", "%range, %yes", "incomplete recovery guard"),
+        ("%ok, %target, %base", "%ok, %last, %base", "wrong recovery endpoint"),
+        ("return %exact, %replay", "return %replay, %exact", "missing recovery decision"),
+    ]:
+        run(recovery.replace(old, new, 1), reason)
     resources = (FIXTURES / "resources.mlir").read_text()
     run(run(resources))
     for old, new, reason in [
