@@ -1,6 +1,8 @@
 # RSInfra：可持续自优化的推理引擎
 
-[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0029 · Model IR 与多模态输入](docs/model-input.md)从同一批 64 行特征出发，说明模型怎样区分 71 行注入和 7 行查询，以及如何检查输入和真实 SSA 消费者。
+[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0030 · Resource 与 Effect](docs/resource-effects.md) 从两个问题说明执行时的权限检查。已提交的页只剩一个持有者时，谁能写入？原请求取消后，哪一个读者决定特征何时可以回收？
+
+[RFC 0029 · Model IR 与多模态输入](docs/model-input.md)从同一批 64 行特征出发，说明模型怎样区分 71 行注入和 7 行查询，以及如何检查输入和真实 SSA 消费者。
 
 **第一次读 IR**　同一批请求算了四行、读出两行，为什么只提交三行？从 [5 分钟导读](docs/ir-guide.md)开始，再用 [15 分钟在 CPU 上跟跑](docs/ir-walkthrough.md)，无需下载模型。沿[源码导航](docs/ir-walkthrough.md#源码导航)追到提交点后，读 [#19 的体系复审](docs/ir-system-review.md)，了解哪些条件会让状态、历史和输出不一致。
 
