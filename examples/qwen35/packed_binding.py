@@ -109,6 +109,7 @@ def build(model, choice, rows):
         ]
         site.attributes["callee"] = ir.FlatSymbolRefAttr.get("mlp_selected")
         program.operation.verify()
+        require(model.entry.verify(table["extend"]) == model.uses, "changed model input consumers")
         text = str(program)
         adapters = dict(model.adapters)
 

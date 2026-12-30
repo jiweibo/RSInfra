@@ -7,10 +7,11 @@ from functools import partial
 from itertools import pairwise
 from types import MappingProxyType
 
+import model_input
 import model_ir
 import numpy as np
 import torch
-from engine_ir import FRAME, Engine, Work
+from engine_ir import Engine, Work
 from executor import lower
 from hf_import import FILES, REVISION, WEIGHTS, load
 from iree.compiler import ir
@@ -234,7 +235,7 @@ def project(model, view, request, *, history_only=False):
     text(len(ids))
     if prepared:
         model.resources.check(view, model.source(images), request.feature)
-    extent = model.media.measure(len(ids) - len(rows), describe(images), c.hidden_size, 2, inject=True)
+    extent = model.entry.measure(model.media, len(ids) - len(rows), describe(images))
     require(extent.language == len(ids) and old.next_position + extent.advance == pos, "wrong media extent")
     cursor = Cursor(
         model.binding,
@@ -324,7 +325,9 @@ class ImageModel(PackedModel):
         )
         self.encoder = Encoder(vision, params, self.device)
         self.layout = Rules("image-layout.mlir", LAYOUT)
-        self.contract = model_ir.IMAGE_ENTRY
+        self.entry = model_ir.entry(self.c, images=True)
+        self.contract = self.entry.contract
+        require(self.encoder.entry.results[0].type == self.entry.inputs[-1].type, "incompatible projection")
         self.text = model_ir.program(self.c, packed=True, images=True)
         self.digest = sha(self.text.encode())
         self.binding = sha(
@@ -357,6 +360,7 @@ class ImageModel(PackedModel):
             module = ir.Module.parse(self.text if text is None else text)
             module.operation.verify()
             require(str(module) == self.text, "image entry contract or SSA wiring")
+            self.uses = self.entry.verify(ir.SymbolTable(module.operation)["extend"])
             self._execute = lower(module, "extend", self.adapters)
         self.media = Layout(media_text)
         self.resources = Features(self.device, torch.bfloat16, c.hidden_size, self.media)
@@ -430,6 +434,14 @@ class ImageModel(PackedModel):
         )
         return raw
 
+    def image_inputs(self, frame, parts):
+        features = torch.cat(parts) if parts else self.weights[0].new_empty((0, self.c.hidden_size))
+        return {
+            "axes": torch.tensor(frame.axes, device=self.device, dtype=torch.long).T.contiguous(),
+            "image_rows": frame.rows,
+            "features": features,
+        }
+
     def extra_inputs(self, frame):
         require(type(frame) is ImageFrame, "missing image metadata")
         frame.check(self)
@@ -440,12 +452,7 @@ class ImageModel(PackedModel):
                     parts.append(values)
             elif item.images:
                 parts.append(self._feature(item.images))
-        features = torch.cat(parts) if parts else self.weights[0].new_empty((0, self.c.hidden_size))
-        return (
-            torch.tensor(frame.axes, device=self.device, dtype=torch.long).T.contiguous(),
-            torch.tensor(frame.rows, device=self.device, dtype=torch.long),
-            features,
-        )
+        return self.image_inputs(frame, parts)
 
     def extend(self, frame, states, *, trace=None, execute=None, parameters=()):
         require(execute is None and not parameters, "unapproved image plan or adapter")
@@ -517,7 +524,7 @@ class ImageStore(Store):
 
 class ImageEngine(Engine):
     # The last index refers to validated, frozen sources owned by this invocation.
-    frame_type = FRAME[:-1] + ", tensor<3x?xi64>, tensor<?xi64>, index>"
+    frame_type = model_input.frame_type(images=True)
 
     def __init__(self, model):
         require(type(model) is ImageModel, "image entry required")

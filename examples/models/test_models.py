@@ -127,11 +127,17 @@ class ImportTests(unittest.TestCase):
         raw, w = reduced()
         m = NeoX(raw, w)
         stage = stage_module(m.c)
+        self.assertEqual(m.entry.inputs, PackedModel(*tiny()).entry.inputs)
+        self.assertEqual(m.entry.readout_from, "head")
+        self.assertEqual(len(m.entry.results), 1 + 2 * m.c.num_hidden_layers)
+        self.assertTrue(all(x.dtype == "f32" for x in m.entry.results))
+        self.assertEqual(m.uses["input", "readouts"], (("readout", 1),))
         verify(m.text)
         verify(stage, registered_only=True)
         verify(stage.replace("rsi.layers = 2", "rsi.layers = 3"), "KV dimensions", registered_only=True)
         verify(stage.replace("rsi.width = 8", "rsi.width = 4"), "KV group", registered_only=True)
         for old, new, why in [
+            ("@embed(%arg0,", "@embed(%arg1,", "token consumer"),
             ("%arg6, %arg2)", "%arg5, %arg2)", "independent embedding"),
             ("%arg33, %arg34,", "%arg34, %arg33,", "state provenance"),
             ('rsi.update = "append"', 'rsi.update = "replace"', "state transition"),

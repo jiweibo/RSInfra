@@ -13,18 +13,15 @@ from itertools import accumulate, pairwise
 from pathlib import Path
 from types import MappingProxyType
 
+import model_input as inputs
 import model_ir
 import native
 import torch
 from executor import lower
-from hf_import import PREFIX, REVISION, load, specs
+from hf_import import REVISION, load, specs
 from iree.compiler import ir
+from model_input import require
 from torch.nn import functional as F
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
 
 
 def validate_tokens(c, tokens):
@@ -48,6 +45,7 @@ class Frame:
 
     def validate_layout(self, c):
         t = len(self.tokens)
+        require(0 < t < 2**31, "invalid token count")
         for name in model_ir.FRAME[1:]:
             values = getattr(self, name)
             require(
@@ -64,15 +62,17 @@ class Frame:
         require(
             len(self.past_splits) == len(self.segments) and self.past_splits[0] == 0, "invalid past_splits"
         )
+        require(self.past_splits[-1] < 2**63, "invalid past_splits")
         require(len(self.positions) == t, "positions length")
         for (l, r), (a, b) in zip(pairwise(self.segments), pairwise(self.past_splits), strict=True):
-            past = b - a
-            require(0 <= past and past + r - l <= c.max_position_embeddings, "invalid context length")
-            require(self.positions[l:r] == tuple(range(past, past + r - l)), "invalid positions")
-        require(all(0 <= row < t for row in self.readouts), "invalid readout")
+            expected = inputs.positions(l, r, b - a, c.max_position_embeddings)
+            require(self.positions[l:r] == tuple(expected), "invalid positions")
+        inputs.readouts(self.readouts, t)
 
     @classmethod
     def pack(cls, chunks, lengths, readouts):
+        chunks, lengths = tuple(chunks), tuple(lengths)
+        require(all(type(n) is int and n >= 0 for n in lengths), "invalid past_splits")
         positions = tuple(p for ids, n in zip(chunks, lengths, strict=True) for p in range(n, n + len(ids)))
         return cls(
             tuple(x for ids in chunks for x in ids),
@@ -107,26 +107,7 @@ def verify_model(c, module, *, lora=False):
     )
     tensor = model_ir.tensor
     hidden = tensor("?", c.hidden_size)
-    for i, (name, dtype) in enumerate(
-        zip(model_ir.FRAME, ("i64", "i64", "i32", "i32", "i64"), strict=True)
-    ):
-        require(
-            fn.arg_attrs[i]["rsi.input"].value == name and str(args[i].type) == tensor("?", dtype=dtype),
-            f"bad input {name}",
-        )
-    for i, (name, shape) in enumerate(weights.items(), start):
-        require(
-            fn.arg_attrs[i]["rsi.weight"].value == PREFIX + name and str(args[i].type) == tensor(*shape),
-            f"bad weight {name}",
-        )
-    if lora:
-        require(
-            fn.arg_attrs[len(args) - 2]["rsi.input"].value == "adapter_ids"
-            and fn.arg_attrs[len(args) - 1]["rsi.parameter"].value == PREFIX + model_ir.UP_WEIGHT
-            and str(args[-2].type) == "tensor<?xi32>"
-            and str(args[-1].type) == tensor("?", c.intermediate_size, c.hidden_size),
-            "wrong dynamic parameter ABI",
-        )
+    uses = model_ir.entry(c, lora=lora).verify(fn)
     w = dict(zip(weights, args[start:offset], strict=True))
     ops = iter(fn.entry_block.operations)
 
@@ -215,6 +196,7 @@ def verify_model(c, module, *, lora=False):
     (chosen,) = call("select", "readout", [norm, args[3]], [hidden])
     (logits,) = call("head", "tied_head", [chosen, embedding], [tensor("?", c.vocab_size)])
     expect("func.return", [logits, *outputs], "return")
+    return uses
 
 
 def segment_rms(x, weight, segments, *, eps):
@@ -293,6 +275,7 @@ class PackedEntry:
         return (
             self.lora,
             self.contract,
+            self.entry,
             self.generation,
             self.score_type,
             self.c,
@@ -304,7 +287,8 @@ class PackedEntry:
         require(self.identity() == self._identity, "stale model or weight generation")
 
     def extra_inputs(self, frame):
-        return ()
+        require(type(frame) is Frame, "input capability mismatch")
+        return {}
 
     @torch.inference_mode()
     def extend(self, frame, states, *, trace=None, execute=None, parameters=()):
@@ -318,15 +302,15 @@ class PackedEntry:
 
             check_inputs(*parameters, batch, self.c, self.device)
         # Segment metadata remains on the host. No device-to-host index readback.
-        extra = self.extra_inputs(frame)
+        values = {name: getattr(frame, name) for name in model_ir.FRAME}
+        values.update(self.extra_inputs(frame))
+        sizes = {"T": len(frame.tokens), "B+1": batch + 1, "R": len(frame.readouts)}
+        if self.entry.fusion == "inject":
+            sizes["F"] = len(frame.rows)
+        operands = self.entry.tensors(values, sizes, self.device)
         self.calls += 1
         scores, *pending = (self._execute if execute is None else execute)(
-            torch.tensor(frame.tokens, dtype=torch.int64, device=self.device),
-            torch.tensor(frame.positions, dtype=torch.int64, device=self.device),
-            torch.tensor(frame.segments, dtype=torch.int32, device="cpu"),
-            torch.tensor(frame.readouts, dtype=torch.int32, device=self.device),
-            torch.tensor(frame.past_splits, dtype=torch.int64, device="cpu"),
-            *extra,
+            *operands,
             *self.weights,
             *states,
             *parameters,
@@ -366,6 +350,7 @@ class PackedModel(PackedEntry):
                 f"invalid weight layout {key}",
             )
         self.weights = tuple(weights[k] for k in expected)
+        self.entry = model_ir.entry(c, lora=lora)
         self._identity = self.identity()
         self.text = model_ir.program(c, packed=True, lora=lora)
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
@@ -387,7 +372,7 @@ class PackedModel(PackedEntry):
         self.adapters = MappingProxyType(adapters)
         with ir.Context():
             module = ir.Module.parse(self.text)
-            verify_model(c, module, lora=lora)
+            self.uses = verify_model(c, module, lora=lora)
             self._execute = lower(module, "extend", adapters)
         self.calls = 0
 

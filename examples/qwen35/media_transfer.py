@@ -85,7 +85,7 @@ class Intent:
             )
             cuts.append(b - a)
         media = model.source(self.prompt.images).media
-        extent = model.media.measure(n - len(rows), media, model.c.hidden_size, 2, inject=True)
+        extent = model.entry.measure(model.media, n - len(rows), media)
         length, pos, keep = route.resume(extent, 0)
         require((length, pos, keep) == (n, full.next_position, 0), "wrong injection frontier")
         cursor = Progress(

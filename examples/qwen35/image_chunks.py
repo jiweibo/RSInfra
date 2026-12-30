@@ -99,7 +99,7 @@ def validate(model, groups, view, request, readouts, atomic):
     source = groups.source(p.images) if p.images else None
     media = source.media if source else ()
     patches = sum(model.media.describe(m, execute=True)[0] for m in media)
-    extent = model.media.measure(len(p.tokens) - len(rows), media, model.c.hidden_size, 2, inject=True)
+    extent = model.entry.measure(model.media, len(p.tokens) - len(rows), media)
     return Tape(
         full.tokens,
         full.spans,
@@ -200,12 +200,7 @@ class ChunkModel(ImageModel):
                 pool.check(item.tape.source, item.feature)
                 with pool.values.read(pool.owner, item.tape.source, item.feature) as value:
                     parts.append(value[a:b])
-        features = torch.cat(parts) if parts else self.weights[0].new_empty((0, self.c.hidden_size))
-        return (
-            torch.tensor(frame.axes, device=self.device, dtype=torch.long).T.contiguous(),
-            torch.tensor(frame.rows, device=self.device, dtype=torch.long),
-            features,
-        )
+        return self.image_inputs(frame, parts)
 
 
 class ChunkStore(Store):

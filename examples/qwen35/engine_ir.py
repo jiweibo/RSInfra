@@ -7,6 +7,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import acceptance
+import model_input as inputs
 import model_ir
 import torch
 from executor import lower
@@ -16,8 +17,8 @@ from state_ir import Store, View
 
 STREAMS = "engine.streams@1"
 PROGRAM = Path(__file__).resolve().parents[1] / "mlir" / "engine-step.mlir"
-ROWS = "tensor<?xi32>"
-FRAME = f"tuple<tensor<?xi64>, tensor<?xi64>, {ROWS}, {ROWS}, tensor<?xi64>>"
+ROWS = inputs.BASE[3].type
+FRAME = inputs.frame_type()
 SCORES = "tensor<?x?xbf16>"
 
 
@@ -112,6 +113,12 @@ class Engine:
 
     def __init__(self, model, program=None, *, store=None):
         self.model = model
+        require(
+            model.entry.contract == model.contract
+            and model.entry.symbol == "extend"
+            and self.frame_type == inputs.frame_type(images=model.entry.fusion == "inject"),
+            "incompatible model entry",
+        )
         self.store = Store(model) if store is None else store
         require(self.store.model is model, "foreign store binding")
         self.history = []
