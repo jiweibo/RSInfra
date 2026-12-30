@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass, replace
 from itertools import accumulate
 
+import model_input
 import torch
 from executor import lower
 from iree.compiler import ir
@@ -11,6 +12,28 @@ from media import Feature, Features, Grid, Layout, Media, Source, fingerprint
 from packed_model import require
 from rules import LIMIT, MLIR
 from state_ir import View
+
+ENTRY = model_input.Entry(
+    "media.cross@1",
+    "cross",
+    (
+        model_input.Field("queries", "f32", ("T", 2)),
+        model_input.Field("read_only_memory", "f32", ("M", 4)),
+        model_input.Field("visible", "i1", ("T", "M")),
+        model_input.Field("readouts", "i64", ("R",)),
+    ),
+    (),
+    (
+        model_input.Field("selected", "f32", ("R", 2), "result"),
+        model_input.Field("probabilities", "f32", ("T", "M"), "result"),
+    ),
+    fusion="memory",
+    consumers=(
+        ("read_only_memory", (("scores", 1), ("read_memory", 1))),
+        ("visible", (("visible_softmax", 1),)),
+    ),
+    readout_from="arith.addf",
+)
 
 
 @dataclass(frozen=True)
@@ -35,7 +58,7 @@ def normalize(scores, allowed):
     return torch.where(active, masked, 0.0).softmax(1).masked_fill(~allowed, 0.0)
 
 
-def bind(text):
+def bind(text, *, with_uses=False):
     adapters = {
         "torch.scores": lambda q, kv: (q @ kv[:, :2].T) / math.sqrt(2),
         "torch.normalize": normalize,
@@ -47,14 +70,8 @@ def bind(text):
         module.operation.verify()
         symbols = ir.SymbolTable(module.operation)
         fn = symbols["cross"]
-        require(
-            fn.attributes["rsi.contract"].value == "media.cross@1" and len(fn.body.blocks) == 1,
-            "cross-attention entry",
-        )
-        roles = ("queries", "read_only_memory", "visible", "readouts")
-        types = ("tensor<?x2xf32>", "tensor<?x4xf32>", "tensor<?x?xi1>", "tensor<?xi64>")
-        for arg, attr, role, ty in zip(fn.arguments, fn.arg_attrs, roles, types, strict=True):
-            require(attr["rsi.input"].value == role and str(arg.type) == ty, "wrong memory or query type")
+        uses = ENTRY.verify(fn)
+        query_type = ENTRY.inputs[0].type
         q, kv, mask, rows = fn.arguments
         ops = iter(fn.entry_block.operations)
 
@@ -79,24 +96,27 @@ def bind(text):
 
         dot = call("scores", "scores", "dot_scaled", [q, kv], "tensor<?x?xf32>")
         p = call("normalize", "visible_softmax", "masked_softmax_zero", [dot, mask], "tensor<?x?xf32>")
-        v = call("context", "read_memory", "read_values", [p, kv], types[0])
+        v = call("context", "read_memory", "read_values", [p, kv], query_type)
         add = next(ops)
         require(add.operation.name == "arith.addf" and list(add.operands) == [q, v], "cross residual")
-        y = call("select", "readout", "select", [add.result, rows], types[0])
+        y = call("select", "readout", "select", [add.result, rows], query_type)
         ret = next(ops)
         require(ret.operation.name == "func.return" and list(ret.operands) == [y, p], "cross result")
-        return lower(module, "cross", adapters)
+        program = lower(module, "cross", adapters)
+        return (program, uses) if with_uses else program
 
 
 class CrossAttention:
     """One query block per request. The immutable memory survives step and pack order changes."""
+
+    entry = ENTRY
 
     def __init__(self, device="cpu", *, media_text=None, text=None):
         self.layout = Layout(media_text)
         self.device = torch.empty(0, device=device).device
         self.features = Features(self.device, torch.float32, 4, self.layout)
         self.text = (MLIR / "cross-attention.mlir").read_text() if text is None else text
-        self.run = bind(self.text)
+        self.run, self.uses = bind(self.text, with_uses=True)
         self._current = {}
         self.history = []
 
@@ -170,7 +190,7 @@ class CrossAttention:
                 and torch.isfinite(q).all().item(),
                 "invalid query",
             )
-            extent = self.layout.measure(len(q), source.media, 4, 4, inject=False)
+            extent = self.entry.measure(self.layout, len(q), source.media)
             require(
                 extent.memory == view.memory.rows and view.length + extent.language <= LIMIT,
                 "wrong memory extent",
@@ -181,9 +201,11 @@ class CrossAttention:
                 _, n, _ = self.layout.describe(item, execute=True)
                 columns.append((owners.index(item.owner), window, n))
             queries.append(q)
-            positions.extend((i, view.length + j) for j in range(extent.language))
+            begin = len(positions)
+            absolute = model_input.positions(begin, begin + extent.language, view.length, LIMIT)
+            positions.extend((i, pos) for pos in absolute)
             extents.append(extent)
-        require(all(type(r) is int and 0 <= r < len(positions) for r in readouts), "invalid readout")
+        model_input.readouts(readouts, len(positions))
         limits = tuple(accumulate((e.language for e in extents), initial=0))
         intervals = [
             [self.layout.allows(i, owner, pos, *window) for owner, window, _ in columns]
@@ -191,11 +213,21 @@ class CrossAttention:
         ]
         repeats = torch.tensor([n for _, _, n in columns], device=self.device)
         mask = torch.tensor(intervals, device=self.device, dtype=torch.bool).repeat_interleave(repeats, dim=1)
-        rows = torch.tensor(readouts, dtype=torch.long, device=self.device)
-        sites = []
-        values, prob = self.run(
-            torch.cat(queries), torch.cat(memories), mask, rows, trace=lambda name, *_: sites.append(name)
+        sizes = {"T": len(positions), "M": sum(e.memory for e in extents), "R": len(readouts)}
+        args = ENTRY.tensors(
+            {
+                "queries": torch.cat(queries),
+                "read_only_memory": torch.cat(memories),
+                "visible": mask,
+                "readouts": readouts,
+            },
+            sizes,
+            self.device,
         )
+        sites = []
+        values, prob = self.run(*args, trace=lambda name, *_: sites.append(name))
+        for field, x in zip(ENTRY.results, (values, prob), strict=True):
+            field.check(x, sizes, self.device)
         require(
             torch.isfinite(values).all().item()
             and torch.isfinite(prob).all().item()

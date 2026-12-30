@@ -36,7 +36,7 @@ def restore(route, budget, cross, expected, packet):
     )
     require(0 < expected.version <= expected.length and expected.epoch > 0, "invalid query boundary")
     media = expected.source.media
-    extent = cross.layout.measure(expected.length, media, 4, 4, inject=False)
+    extent = cross.entry.measure(cross.layout, expected.length, media)
     n, _, size = route.resume(extent, 0)
     kv = payload["memory"]
     require(

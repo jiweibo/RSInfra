@@ -4,6 +4,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import model_input as inputs
 from hf_import import PREFIX, specs
 from iree.compiler import ir
 from iree.compiler.dialects import arith, func
@@ -30,7 +31,40 @@ PACKED = "qwen35.packed_extend@1"
 LORA = "qwen35.packed_extend@2"
 IMAGE_ENTRY = "qwen35.image_extend@1"
 UP_WEIGHT = "layers.0.mlp.up_proj.weight"
-FRAME = ("tokens", "positions", "segments", "readouts", "past_splits")
+FRAME = tuple(f.name for f in inputs.BASE)
+
+
+def entry(c, *, lora=False, images=False):
+    if images and lora:
+        raise ValueError("images require the packed base-weight entry")
+    weights = {PREFIX + key: shape for key, shape in specs(c).items()}
+    extra, dynamic, consumers = (), (), ()
+    if images:
+        extra = (inputs.AXES, inputs.DESTINATIONS, inputs.Field("features", "bf16", ("F", c.hidden_size)))
+        consumers = (
+            ("axes", (("image_positions", 0),)),
+            ("image_rows", (("image_injection", 1),)),
+            ("features", (("image_injection", 2),)),
+        )
+    if lora:
+        dynamic = (
+            inputs.Field("adapter_ids", "i32", ("B",)),
+            inputs.Field(PREFIX + UP_WEIGHT, "bf16", ("A", c.intermediate_size, c.hidden_size), "parameter"),
+        )
+        consumers = (("adapter_ids", (("decoder.layers[0].mlp", 5),)),)
+    contract = IMAGE_ENTRY if images else LORA if lora else PACKED
+    return inputs.decoder(
+        contract,
+        weights,
+        schema(c),
+        c.vocab_size,
+        "bf16",
+        readout_from="final_norm",
+        consumers=consumers,
+        extra=extra,
+        dynamic=dynamic,
+        fusion="inject" if images else "none",
+    )
 
 
 def packed_config(c):
@@ -117,19 +151,24 @@ def program(c, *, packed=False, lora=False, images=False):
 
         hidden = ty("?", c.hidden_size) if packed else ty(1, "?", c.hidden_size)
         trig = ty("?", c.rotary_dim)
-        i64, i32 = ty("?", dtype="i64"), ty("?", dtype="i32")
-        frame = [i64, i64, i32, i32, i64] if packed else [ty(1, "?", dtype="i64"), i64]
-        if images:
-            frame.extend((ty(3, "?", dtype="i64"), i64, hidden))
-        slots = schema(c)
-        states = [ir.Type.parse(slot.type(packed)) for slot in slots]
-        params = [ty(*shape) for shape in weights.values()]
-        head = ty("?", c.vocab_size) if packed else ty(1, 1, c.vocab_size)
-        with ir.InsertionPoint(module.body):
-            dynamic = [i32, ty("?", c.intermediate_size, c.hidden_size)] if lora else []
-            entry = func.FuncOp("extend", ([*frame, *params, *states, *dynamic], [head, *states]))
-        if not packed:
+        if packed:
+            boundary = entry(c, lora=lora, images=images)
             with ir.InsertionPoint(module.body):
+                fn = boundary.declare()
+            fn.attributes["rsi.config"] = packed_config(c)
+            start = len(boundary.inputs)
+            head = fn.type.results[0]
+        else:
+            start = 2
+            slots = schema(c)
+            states = [ir.Type.parse(slot.type(False)) for slot in slots]
+            params = [ty(*shape) for shape in weights.values()]
+            head = ty(1, 1, c.vocab_size)
+            with ir.InsertionPoint(module.body):
+                fn = func.FuncOp(
+                    "extend",
+                    ([ty(1, "?", dtype="i64"), ty("?", dtype="i64"), *params, *states], [head, *states]),
+                )
                 gate_type = ty(c.intermediate_size, c.hidden_size)
                 packed_type = ty(2 * c.intermediate_size, c.hidden_size)
                 pack = func.FuncOp(
@@ -138,28 +177,10 @@ def program(c, *, packed=False, lora=False, images=False):
             with ir.InsertionPoint(pack.add_entry_block()):
                 merged = ConcatOp(packed_type, 0, list(pack.arguments))
                 func.ReturnOp([merged.result])
-        tags = [{"rsi.input": ir.StringAttr.get(n)} for n in FRAME] if packed else [{}, {}]
-        if images:
-            tags += [{"rsi.input": ir.StringAttr.get(n)} for n in ("axes", "image_rows", "features")]
-        tags += [{"rsi.weight": ir.StringAttr.get(PREFIX + k)} for k in weights]
-        state_tags = [{"rsi.state": ir.StringAttr.get(slot.name)} for slot in slots]
-        if packed:
-            entry.attributes["rsi.contract"] = ir.StringAttr.get(
-                IMAGE_ENTRY if images else LORA if lora else PACKED
-            )
-            entry.attributes["rsi.config"] = packed_config(c)
-            results = [ir.DictAttr.get({})]
-            for tag, slot in zip(state_tags, slots, strict=True):
-                mode = slot.mode
-                results.append(ir.DictAttr.get({**tag, "rsi.update": ir.StringAttr.get(mode)}))
-            entry.res_attrs = ir.ArrayAttr.get(results)
-        tags += state_tags
-        if lora:
-            tags += [
-                {"rsi.input": ir.StringAttr.get("adapter_ids")},
-                {"rsi.parameter": ir.StringAttr.get(PREFIX + UP_WEIGHT)},
-            ]
-        entry.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(tag) for tag in tags])
+            tags = [{}, {}]
+            tags += [{"rsi.weight": ir.StringAttr.get(PREFIX + k)} for k in weights]
+            tags += [{"rsi.state": ir.StringAttr.get(slot.name)} for slot in slots]
+            fn.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(tag) for tag in tags])
         imports = {}
 
         def call(symbol, site, args, results, contract=None):
@@ -176,9 +197,8 @@ def program(c, *, packed=False, lora=False, images=False):
             op.attributes["rsi.site"] = ir.StringAttr.get(site)
             return list(op.results)
 
-        with ir.InsertionPoint(entry.add_entry_block()):
-            args = list(entry.arguments)
-            start = len(frame)
+        with ir.InsertionPoint(fn.add_entry_block()):
+            args = list(fn.arguments)
             w = dict(zip(weights, args[start : start + len(weights)], strict=True))
             previous = args[start + len(weights) :]
             bounds = [args[2], args[4]] if packed else []

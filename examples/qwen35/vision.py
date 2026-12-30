@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+import model_input
 import model_ir
 import torch
 from executor import lower
@@ -105,6 +106,23 @@ def load_vision(root, processor, device):
     return v, weights
 
 
+def entry(v):
+    return model_input.Entry(
+        "qwen35.image_encode@1",
+        "encode",
+        (
+            model_input.Field("patches", "f32", ("N", v.width)),
+            model_input.Field("grid_thw", "i64", ("J", 3)),
+        ),
+        model_input.parameters(specs(v), "bf16"),
+        (model_input.Field("features", "bf16", ("F", v.out_hidden_size), "result"),),
+        consumers=(
+            ("patches", (("vision.patch", 0),)),
+            ("grid_thw", (("vision.patch", 1), *((f"blocks.{i}.attn", 3) for i in range(v.depth)))),
+        ),
+    )
+
+
 def program(v):
     """One ordered image group per request. All layer order, residuals and parameters are explicit SSA."""
     params = specs(v)
@@ -117,19 +135,10 @@ def program(v):
         hidden = ty("?", v.hidden_size)
         feat = ty("?", v.out_hidden_size)
         trig = ty("?", v.hidden_size // v.num_heads, dtype="f32")
-        inputs = [
-            ty("?", v.width, dtype="f32"),
-            ty("?", 3, dtype="i64"),
-            *(ty(*shape) for shape in params.values()),
-        ]
         tag = ir.StringAttr.get
         with ir.InsertionPoint(module.body):
-            fn = func.FuncOp("encode", (inputs, [feat]))
-        fn.attributes["rsi.contract"] = tag("qwen35.image_encode@1")
+            fn = entry(v).declare()
         fn.attributes["rsi.merge"] = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), v.spatial_merge_size)
-        tags = [{"rsi.input": tag("patches")}, {"rsi.input": tag("grid_thw")}]
-        tags.extend({"rsi.weight": tag(k)} for k in params)
-        fn.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(t) for t in tags])
         imports = {}
 
         def call(name, site, values, returns):
@@ -256,6 +265,7 @@ class Encoder:
                 "bad vision parameter " + name,
             )
         self.v = v
+        self.entry = entry(v)
         self.weights = tuple(params[k] for k in expected)
         self.text = program(v)
         self.calls = 0
@@ -270,10 +280,16 @@ class Encoder:
             m = ir.Module.parse(self.text if text is None else text)
             m.operation.verify()
             require(str(m) == self.text, "vision contract or weight wiring")
+            self.uses = self.entry.verify(ir.SymbolTable(m.operation)["encode"])
             self.run = lower(m, "encode", adapters)
 
     def identity(self):
-        return (self.v, self.run, tuple((id(w), w.data_ptr(), w._version) for w in self.weights))
+        return (
+            self.v,
+            self.entry,
+            self.run,
+            tuple((id(w), w.data_ptr(), w._version) for w in self.weights),
+        )
 
     def __call__(self, pixels, grid):
         require(type(grid) is tuple and grid, "empty image group")
@@ -296,12 +312,14 @@ class Encoder:
             and pixels.device == self.weights[0].device,
             "bad patch tensor",
         )
+        args = self.entry.tensors(
+            {"patches": pixels, "grid_thw": grid}, {"N": patches, "J": len(grid)}, pixels.device
+        )
         record = []
         self.history.append(record)
         self.calls += 1
         return self.run(
-            pixels,
-            torch.tensor(grid, dtype=torch.long),
+            *args,
             *self.weights,
             trace=lambda name, *_: record.append(name),
         )

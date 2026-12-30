@@ -89,9 +89,7 @@ def cross_charge(budget, cross, view, queries):
     owner, source = cross._lookup(view)
     cross.features.check(owner, source, view.memory)
     memory = cross.features._live[view.memory][1]
-    extent = cross.layout.measure(
-        len(queries), source.media, memory.size(1), memory.element_size(), inject=False
-    )
+    extent = cross.entry.measure(cross.layout, len(queries), source.media)
     require(memory.nbytes == extent.feature_bytes and len(memory) == extent.memory, "wrong memory size")
     # This fixture starts at projected FP32 KV. It has no self-attention cache or state tensors.
     return budget.charge(0, extent.feature_bytes, extent.language, resident=False)

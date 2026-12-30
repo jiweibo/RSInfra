@@ -17,6 +17,7 @@ from torch.nn import functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qwen35"))
 import hf_import
+import model_input
 import model_ir
 from executor import lower
 from packed_model import PackedEntry, PackedModel, frozen_config, require
@@ -102,8 +103,19 @@ def shapes(c):
     return specs
 
 
+def entry(c):
+    return model_input.decoder(
+        ENTRY,
+        shapes(c),
+        model_ir.schema(c),
+        c.vocab_size,
+        "f32",
+        readout_from="tied_head" if c.tie_word_embeddings else "head",
+    )
+
+
 def program(c):
-    slots, params = model_ir.schema(c), shapes(c)
+    params = shapes(c)
     with ir.Context(), ir.Location.unknown():
 
         def ty(*dims, dtype="f32"):
@@ -111,14 +123,10 @@ def program(c):
 
         m = ir.Module.create()
         hidden, trig = ty("?", c.hidden_size), ty("?", c.rotary_dim)
-        frame = [ty("?", dtype=t) for t in ("i64", "i64", "i32", "i32", "i64")]
-        states = [ir.Type.parse(s.type(True)) for s in slots]
-        inputs = [*frame, *(ty(*shape) for shape in params.values()), *states]
         scores = ty("?", c.vocab_size)
         with ir.InsertionPoint(m.body):
-            fn = func.FuncOp("extend", (inputs, [scores, *states]))
+            fn = entry(c).declare()
         tag = ir.StringAttr.get
-        fn.attributes["rsi.contract"] = tag(ENTRY)
         fn.attributes["rsi.tied"] = ir.BoolAttr.get(c.tie_word_embeddings)
         fn.attributes["rsi.config"] = ir.DictAttr.get(
             {
@@ -127,16 +135,6 @@ def program(c):
                 "epsilon": ir.FloatAttr.get(ir.F64Type.get(), c.layer_norm_eps),
                 "theta": ir.FloatAttr.get(ir.F64Type.get(), c.rotary_emb_base),
             }
-        )
-        tags = [{"rsi.input": tag(name)} for name in model_ir.FRAME]
-        tags.extend({"rsi.weight": tag(name)} for name in params)
-        tags.extend({"rsi.state": tag(s.name)} for s in slots)
-        fn.arg_attrs = ir.ArrayAttr.get([ir.DictAttr.get(x) for x in tags])
-        fn.res_attrs = ir.ArrayAttr.get(
-            [
-                ir.DictAttr.get({}),
-                *(ir.DictAttr.get({"rsi.state": tag(s.name), "rsi.update": tag(s.mode)}) for s in slots),
-            ]
         )
         imports = {}
 
@@ -267,6 +265,7 @@ class NeoX(PackedEntry):
             self.weights = tuple(tensors[key].to(device=device, dtype=torch.float32) for key in expected)
         self.device = self.weights[0].device
         self.schema = model_ir.schema(c)
+        self.entry = entry(c)
         self.text = program(c)
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {
@@ -285,6 +284,7 @@ class NeoX(PackedEntry):
             module.operation.verify()
             # This ABI accepts only the canonical unoptimized family expansion, including SSA wiring.
             require(str(module) == self.text, "unexpected NeoX import or SSA wiring")
+            self.uses = self.entry.verify(ir.SymbolTable(module.operation)["extend"])
             self._execute = lower(module, "extend", adapters)
         self._identity = self.identity()
         self.calls = 0
