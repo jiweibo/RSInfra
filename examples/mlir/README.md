@@ -2,6 +2,8 @@
 
 [设计契约](../../docs/mlir-model-compiler.md) · [候选清单](../gate-candidate.json)
 
+[RFC 0033](../../docs/ir-debugging.md) 的[离线示例](../ir-debug/README.md)可导出 34 份真实阶段 MLIR，用于核对 `@extend`、`@stage_private`、`@plan` 与 `@submit`。从仓库根目录运行 `python3 -I -S examples/qwen35/ir_debug.py --output build/ir-debug.html --ir-dir build/debug-ir`，在新建的 `build/debug-ir/0` 至 `3` 中分别查看。
+
 验证一件事：**同一模型调用点能否在不修改调用者的情况下接入另一个 MLIR 实现，并独立改变它的分块方式？**
 
 | 文件 | 角色 |
