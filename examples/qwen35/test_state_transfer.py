@@ -288,6 +288,31 @@ class Transfer(unittest.TestCase):
         self.assertIs(self.src.view("R"), v)
         self.assertEqual(self.src.free, 7)
 
+    def test_precision_change_cannot_relabel_committed_history(self):
+        def changed():
+            return patch.object(torch, "get_float32_matmul_precision", return_value="other")
+
+        with changed(), self.assertRaisesRegex(ValueError, "stale numeric policy"):
+            self.tx.freeze("A")
+        self.assertFalse(self.src.frozen or self.src._busy)
+        packet = self.tx.freeze("A")
+        with changed(), self.assertRaisesRegex(ValueError, "stale numeric policy"):
+            self.rx.prepare(packet)
+        self.assertFalse(self.dst.inbox or self.dst.reserved)
+        ready = self.rx.prepare(packet)
+        with changed(), self.assertRaisesRegex(ValueError, "stale numeric policy"):
+            self.tx.grant(ready)
+        self.assertEqual(self.tx.phase, "frozen")
+        grant = self.tx.grant(ready)
+        with changed(), self.assertRaisesRegex(ValueError, "stale numeric policy"):
+            self.rx.install(grant)
+        self.assertFalse(self.dst._current or self.target.ledger)
+        ack = self.rx.install(grant)
+        with changed(), self.assertRaisesRegex(ValueError, "stale numeric policy"):
+            self.rx.claim(ack)
+        self.assertEqual(self.rx.claim(ack), self.base.prediction)
+        self.tx.retire(ack)
+
     def test_recheck_history_and_readout_at_grant_and_claim(self):
         packet = self.tx.freeze("A")
         grant = self.tx.grant(self.rx.prepare(packet))

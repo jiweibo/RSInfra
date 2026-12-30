@@ -181,7 +181,8 @@ class PlacedStore(Placement, AdapterStore):
 
 def identity(session, adapter, peer):
     db, model = session.store, session.model
-    session.plan.validate()
+    # A changed global precision must not relabel history computed under the prior binding.
+    session.identity()
     require(type(peer) is str and len(peer) == 32 and peer != db.instance, "invalid peer")
     db._weight(adapter)
     require(
@@ -200,7 +201,7 @@ def identity(session, adapter, peer):
         "bound": session.plan.bound.digest,
         "position": "text.zero-based.causal",
         "state": "qwen35.stage@1",
-        "numeric": [NUMERIC, "segmented-rms@1", "bf16-gdn-fp32", torch.get_float32_matmul_precision()],
+        "numeric": [NUMERIC, "segmented-rms@1", "bf16-gdn-fp32", session.precision],
         "backend": [model.device.type, torch.__version__],
         "sampling": "greedy.first-index.source@1",
     }
