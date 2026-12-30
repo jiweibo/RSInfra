@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import model_input
+import resources
 import torch
 from executor import lower
 from iree.compiler import ir
@@ -226,6 +227,7 @@ class CrossAttention:
         )
         sites = []
         values, prob = self.run(*args, trace=lambda name, *_: sites.append(name))
+        resources.fresh((values, prob), args, "cross output alias")
         for field, x in zip(ENTRY.results, (values, prob), strict=True):
             field.check(x, sizes, self.device)
         require(

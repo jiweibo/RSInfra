@@ -28,6 +28,15 @@ from verify_image import prepare, scene
 from vision import IMAGE, PROCESSOR, load_vision
 
 
+def expect_error(action, token, reason):
+    try:
+        action(token)
+    except ValueError as error:
+        check(reason in str(error), str(error))
+        return
+    raise AssertionError("premature feature release")
+
+
 def cross_cut(whole, cut):
     a, x = whole
     b, y = cut
@@ -180,7 +189,21 @@ def exercise(model, hf, processor, name, parts, ends):
             def cancel(item, scores):
                 queue.cancel(item.view)
 
-            check(not queue.tick(available=left, decide=cancel), "cancelled scores escaped")
+            # Keep a second branch and a real read alive while the first writer is cancelled.
+            branch = db.open("reader", checkpoint=ticket)
+            token = branch.cursor.feature
+            pool = queue.groups
+            a, b = branch.cursor.remaining
+            with pool.values.read(pool.owner, token.source, token, rows=(a, b)) as feature:
+                compare(feature, gold["feature"][a:b], "retained feature window")
+                check(not queue.tick(available=left, decide=cancel), "cancelled scores escaped")
+                expect_error(pool.values.release, token, "busy feature")
+                expect_error(queue.evict, token, "busy feature")
+                compare_slots(db.snapshot(branch), frozen, "read-only branch")
+            check(not pool.values._readers and not pool.values._quarantine, "unconfirmed feature copy")
+            db.close(branch)
+            expect_error(pool.values.release, token, "busy feature")
+            print(name, "retained", a, b, "cuda-event" if device.type == "cuda" else "host", flush=True)
             current = db.view(name)
             check(
                 current.epoch == prior.epoch + 1 and current.cursor is prior.cursor, "cancel mutated cursor"
