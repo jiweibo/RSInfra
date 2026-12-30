@@ -8,6 +8,7 @@ import torch
 from engine_ir import Engine
 from framework import Registry, Request
 from iree.compiler import ir
+from lowering import lower_stage, specialize_plan
 from packed_binding import CATALOG, DEFAULT, ROUTED, SEGMENTED, build, catalog
 from packed_model import require
 from rules import LIMIT, Rules
@@ -137,7 +138,9 @@ class Plan:
 
     image_cursor = False
 
-    def __init__(self, engine, *, text=None, registry=None, workspace_bytes=None):
+    def __init__(
+        self, engine, *, text=None, registry=None, workspace_bytes=None, state=None, implementation=None
+    ):
         if isinstance(engine, Engine):
             require((engine.model.contract == "qwen35.image_extend@1") == self.image_cursor,
                     "image plan unsupported")
@@ -145,26 +148,10 @@ class Plan:
         self.engine, self.model, self.store = engine, engine.model, engine.store
         if self.model.lora:
             require(hasattr(self.store, "parameters"), "missing adapter store")
+        self.stage = lower_stage(engine, state)
+        require(text is None or implementation is None, "ambiguous plan binding")
         if text is None:
-            from rules import MLIR
-
-            with ir.Context():
-                template = ir.Module.parse((MLIR / "plan.mlir").read_text())
-                plan = ir.SymbolTable(template.operation)["plan"]
-                bridges = [s.layer for s in self.model.schema if s.role == "k"]
-                if tuple(plan.attributes["rsi.segments"]) != tuple(bridges):
-                    plan.attributes["rsi.segments"] = ir.DenseI64ArrayAttr.get(bridges)
-                    text = str(template)
-                if self.model.lora:
-                    (dispatch,) = [
-                        op
-                        for op in plan.entry_block.operations
-                        if "rsi.bind" in op.attributes
-                    ]
-                    dispatch.attributes["rsi.symbol"] = ir.StringAttr.get("lora_mlp")
-                    dispatch.attributes["rsi.impl"] = ir.StringAttr.get(ROUTED)
-                    dispatch.attributes["rsi.operator"] = ir.StringAttr.get("qwen35.packed.lora_mlp@1")
-                    text = str(template)
+            text = specialize_plan(self.model, implementation)
         self.rules = Rules("plan.mlir", GUARD, text=text)
         self.registry, self.binding, self.bridges, slots, self.events = bind_plan(
             self.rules.text, self.model, registry
@@ -177,14 +164,16 @@ class Plan:
             "insufficient workspace",
         )
         self._slots = slots
-        self._scratch = torch.empty(self.scratch_bytes, dtype=torch.uint8, device=self.model.device)
-        self._base = (self._scratch, self._scratch.data_ptr())
         self._serial, self._inflight = 0, None
         entry = self.registry.items.get(self.binding[-1])
         require(entry is not None, "unavailable implementation")
         rows = min(entry.rows) if entry.rows else 1
         self.selected = self._match(rows)
         self.bound = build(self.model, self.selected, rows)
+        self._scratch = torch.empty(self.scratch_bytes, dtype=torch.uint8, device=self.model.device)
+        self._base = (self._scratch, self._scratch.data_ptr())
+        self.writes = []
+        self.precision = torch.get_float32_matmul_precision()
         self.version = self._version()
         self.capture = None
         self.traces = []
@@ -248,7 +237,19 @@ class Plan:
     def _version(self):
         return (
             self.model.digest,
+            self.model.text,
+            self.model.adapters,
             self.engine.digest,
+            self.engine.text,
+            self.stage,
+            self.precision,
+            self.rules.text,
+            self.rules.guard,
+            self.store.rules.text,
+            self.store.rules.lowered,
+            self.store.rules.gather,
+            self.store.rules.scatter,
+            self.store.rules.reserve,
             self.rules.digest,
             self.store.rules.digest,
             self.model._execute,
@@ -278,8 +279,10 @@ class Plan:
     def validate(self):
         self.model.check_identity()
         self.store.validate_layout()
+        require(torch.get_float32_matmul_precision() == self.precision, "stale numeric policy")
         require(
-            self.engine.model is self.model
+            self.model is self.store.model is self.store._issuer
+            and self.engine.model is self.model
             and self.engine.store is self.store
             and self._version() == self.version
             and self.registry.items.get(self.selected.id) == self.selected,
@@ -309,6 +312,9 @@ class Plan:
             return "graph-layout"
         return "shape-or-capacity"
 
+    def _stage(self, *args):
+        return self.stage.execute(*args, trace=lambda site, *_: self.writes.append(site))
+
     def step(self, work, readouts, *, decide=None, **guards):
         work, readouts = tuple(work), tuple(readouts)
         require(work, "empty dispatch")
@@ -316,6 +322,7 @@ class Plan:
         mode = self.choose(
             t, len(work), len(readouts), max(x.view.length + len(x.tokens) for x in work), **guards
         )
+        self.store._check_pool()
         trace = {
             "guard": mode,
             "backend": "torch-eager",
@@ -341,6 +348,7 @@ class Plan:
             return result
 
         workspace = self._reserve()
+        self.writes = []
         try:
             output = self.engine.step(
                 work,
@@ -348,6 +356,7 @@ class Plan:
                 decide=checked_decision,
                 _bound=partial(self.bound.execute, trace["returns"]),
                 _workspace=workspace,
+                _stage=self._stage,
             )
         except Exception:
             trace["events"].append("abort")

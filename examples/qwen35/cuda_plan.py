@@ -384,7 +384,8 @@ class CudaPlan(Plan):
         super().validate()
         r = self.recipe
         require(
-            (r, r.digest, r.capacity, r.warmup, r.layout, r.prepare, r.submit) == self._recipe,
+            (r, r.digest, r.capacity, r.warmup, r.layout, r.prepare, r.submit) == self._recipe
+            and sha(r.text) == r.digest,
             "changed graph recipe",
         )
 
@@ -425,6 +426,7 @@ class CudaPlan(Plan):
     def prepare(self, view):
         self.validate()
         self.store._check_view(view)
+        self.store._check_pool()
         require(self.image is None and self.engine._scope is None and not self.store._busy, "busy capture")
         require(self.supports_placement(view), "unsupported placement")
         require(self.store.layout[:2] == self.recipe.layout, "unsupported capture layout")
@@ -511,6 +513,8 @@ class CudaPlan(Plan):
             finally:
                 if len(self.traces) > start:
                     self.traces[start].update(graph_guard=mode, submitted=0)
+        self.store._check_pool()
+        self.writes = []
         image = self.image
         self.serial += 1
         trace = {
@@ -544,7 +548,7 @@ class CudaPlan(Plan):
             return result
 
         try:
-            out = self.engine.step(items, rows, decide=resolve, _bound=launch.invoke)
+            out = self.engine.step(items, rows, decide=resolve, _bound=launch.invoke, _stage=self._stage)
             trace["published"] = bool(out)
             return out
         except BaseException:
