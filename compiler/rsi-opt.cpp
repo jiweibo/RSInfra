@@ -727,6 +727,47 @@ static LogicalResult verifyImageEntry(func::FuncOp fn) {
   return success();
 }
 
+// A same-shaped dot matrix must never bypass visibility on its way to the values.
+// Native leaves are trusted read-only contracts. Their inputs may not be cast,
+// returned as memory, passed through other calls or projected into a second use.
+static LogicalResult verifyCross(func::FuncOp fn) {
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 4 ||
+      fn.getNumResults() != 2 || fn.getName() != "cross")
+    return fn.emitError("invalid visual memory signature");
+  const StringRef roles[] = {"queries", "read_only_memory", "visible", "readouts"};
+  for (unsigned i = 0; i < 4; ++i) {
+    auto role = fn.getArgAttrOfType<StringAttr>(i, "rsi.input");
+    if (!role || role.getValue() != roles[i])
+      return fn.emitError("unexpected visual memory role");
+  }
+  auto it = fn.front().begin();
+  auto expect = [&](StringRef callee, StringRef contract, Value x, Value y) -> Value {
+    auto op = dyn_cast<func::CallOp>(&*it);
+    if (!op || op.getNumResults() != 1 || op.getNumOperands() != 2 ||
+        op.getCallee() != callee || op.getOperand(0) != x || op.getOperand(1) != y)
+      return {};
+    auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(op, op.getCalleeAttr());
+    if (!decl || !decl.isExternal() || !decl->hasAttr("rsi.native") ||
+        tag(decl, "rsi.contract") != contract || tag(decl, "rsi.impl") != ("torch." + callee).str())
+      return {};
+    ++it;
+    return op.getResult(0);
+  };
+  Value query = fn.getArgument(0), memory = fn.getArgument(1);
+  Value dot = expect("scores", "cross.dot_scaled@1", query, memory);
+  Value prob = expect("normalize", "cross.masked_softmax_zero@1", dot, fn.getArgument(2));
+  Value context = expect("context", "cross.read_values@1", prob, memory);
+  auto add = dyn_cast<arith::AddFOp>(&*it);
+  if (!dot || !prob || !context || !add || add.getLhs() != query || add.getRhs() != context)
+    return fn.emitError("broken masked memory dependency");
+  ++it;
+  Value result = expect("select", "cross.select@1", add.getResult(), fn.getArgument(3));
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!result || !ret || ret.getOperand(0) != result || ret.getOperand(1) != prob)
+    return fn.emitError("unexpected cross-attention readout");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
   if (fn->hasAttr("rsi.contract") && contract.empty())
@@ -737,6 +778,8 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
   if ((contract == "neox.packed_extend@1" || contract == "qwen35.packed_extend@1" ||
        contract == "qwen35.packed_extend@2" || contract == "qwen35.image_extend@1") &&
       failed(verifyResources(fn)))
+    return failure();
+  if (contract == "media.cross@1" && failed(verifyCross(fn)))
     return failure();
   if (contract == "qwen35.image_extend@1" && failed(verifyImageEntry(fn)))
     return failure();
