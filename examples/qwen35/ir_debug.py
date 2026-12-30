@@ -74,17 +74,16 @@ def checksum(text):
 
 
 def render(runs, *, bundled=False):
+    return offline_page(UI, {"runs": runs, "example": bundled, "source": sources()})
+
+
+def offline_page(ui, payload):
     # Escape HTML delimiters even inside an inert application/json script. The UI uses text nodes.
-    data = json.dumps(
-        {"runs": runs, "example": bundled, "source": sources()},
-        ensure_ascii=True,
-        allow_nan=False,
-        separators=(",", ":"),
-    )
+    data = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     data = data.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-    template = (UI / "page.html").read_text(encoding="utf-8")
-    script = (UI / "viewer.js").read_text(encoding="utf-8")
-    style = (UI / "viewer.css").read_text(encoding="utf-8")
+    template = (ui / "page.html").read_text(encoding="utf-8")
+    script = (ui / "viewer.js").read_text(encoding="utf-8")
+    style = (ui / "viewer.css").read_text(encoding="utf-8")
     return (
         template.replace("{{js-hash}}", checksum(script))
         .replace("{{css-hash}}", checksum(style))
