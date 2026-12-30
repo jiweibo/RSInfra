@@ -253,7 +253,7 @@ class ChunkStore(Store):
         self.synchronize()
         del self._current[view.seq]
 
-    def live(self):
+    def _live(self):
         return (*self._current.values(), *self._saved.values())
 
     def acquire(self, views, frame):

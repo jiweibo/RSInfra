@@ -57,7 +57,7 @@ class Chunks:
 
     def usage(self):
         # Current views and checkpoint hits may refer to the *same* immutable tuple.
-        live = {id(values): v.length for v, values in self.store.live() if v.length}
+        live = {id(values): v.length for v, values in self.store._live() if v.length}
         pages = sum((n + self.budget.page_rows - 1) // self.budget.page_rows for n in live.values())
         return Cost(
             feature_bytes=self.groups.bytes(), state_slots=len(live) * self.slots, kv_pages=pages * self.banks
@@ -65,7 +65,7 @@ class Chunks:
 
     def evict(self, token):
         require(
-            not self.running and all(v.cursor.feature is not token for v, _ in self.store.live()),
+            not self.running and all(v.cursor.feature is not token for v, _ in self.store._live()),
             "pinned or in-flight projection",
         )
         self.store.synchronize()
