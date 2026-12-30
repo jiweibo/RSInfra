@@ -12,11 +12,11 @@ from unittest.mock import patch
 import torch
 from engine_ir import Engine, Work
 from packed_model import PackedModel
-from paged import STORAGE as CONTRACTS, PagedStore
+from paged import STORAGE as CONTRACTS
+from paged import PagedStore
 from rules import LIMIT, MLIR, Rules
 from test_core import verify
 from test_packed_model import tiny
-
 
 STORAGE = (MLIR / "storage.mlir").read_text()
 COPY = next(line for line in STORAGE.splitlines() if "memref.copy %src, %row" in line)
@@ -56,6 +56,20 @@ def variants(text):
     yield text
     if opt := os.getenv("MLIR_OPT"):
         yield subprocess.check_output([opt, "--inline", "--canonicalize"], text=True, input=text)
+
+
+def fail_copy(db, direction, message):
+    # Leave the sealed Plan imports intact. Fail inside the real transfer,
+    # after the address/permission checks and before copying the selected row.
+    from rules import copy_row
+
+    def fault(src, dst):
+        bank = dst if direction == "scatter" else src
+        if bank.untyped_storage().data_ptr() == db.pool.data_ptr():
+            raise RuntimeError(message)
+        return copy_row(src, dst)
+
+    return patch("rules.copy_row", fault)
 
 
 def equal_slots(a, b):
@@ -163,9 +177,8 @@ class StorageTests(unittest.TestCase):
             STORAGE.replace("memref.copy %row, %dst", "memref.copy %pool, %dst"),
         ):
             for text in variants(source):
-                with self.subTest(source=source[-360:]):
-                    with self.assertRaisesRegex(ValueError, "storage effect"):
-                        PagedStore(self.model, 8, text=text)
+                with self.subTest(source=source[-360:]), self.assertRaisesRegex(ValueError, "storage effect"):
+                    PagedStore(self.model, 8, text=text)
                 if os.getenv("RSI_OPT"):
                     with self.subTest(verifier=source[-360:]):
                         verify(text, "storage effect")

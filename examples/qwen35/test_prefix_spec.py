@@ -12,7 +12,7 @@ from engine_ir import Engine, Work
 from plan import Plan
 from prefix_spec import Session
 from test_schedule import PackedModel, queue, tiny
-from test_storage import equal_slots
+from test_storage import equal_slots, fail_copy
 
 
 class PrefixTests(unittest.TestCase):
@@ -157,7 +157,7 @@ class PrefixTests(unittest.TestCase):
             tokens = [2, 5, 7]
             work = [Work(z.open(a), tokens), Work(z.open(b), (8,))]
 
-            def recycle(item, scores):
+            def recycle(item, scores, tokens=tokens, work=work):
                 tokens.clear()
                 work.clear()
                 return len(item.tokens)
@@ -253,7 +253,7 @@ class PrefixTests(unittest.TestCase):
             self.session.trial("D", (1,))
         trial = self.session.trial("A", (2, 3))
         with (
-            patch.object(self.db.rules, "scatter", side_effect=RuntimeError("storage failure")),
+            fail_copy(self.db, "scatter", "storage failure"),
             self.assertRaisesRegex(RuntimeError, "storage failure"),
         ):
             trial.tick()

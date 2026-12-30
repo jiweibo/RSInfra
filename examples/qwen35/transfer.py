@@ -14,7 +14,7 @@ from hf_import import REVISION
 from iree.compiler import ir
 from lora import NUMERIC, AdapterStore
 from packed_model import Frame, check_slots, require
-from paged import Image
+from paged import Image, storage
 from prefix_spec import History
 from rules import MLIR
 from safetensors.torch import load, save
@@ -112,19 +112,6 @@ class Route:
             return self._run(seq)
         finally:
             self.endpoints = None
-
-
-def storage(layout):
-    """Specialize the existing scatter/gather program, including its page address calculation."""
-    rows, order = layout
-    with ir.Context():
-        module = ir.Module.parse((MLIR / "storage.mlir").read_text())
-        fn = ir.SymbolTable(module.operation)["page_rows"]
-        fn.attributes["rsi.bank_order"] = ir.StringAttr.get(order)
-        constant, _ = fn.entry_block.operations
-        constant.attributes["value"] = ir.IntegerAttr.get(ir.IndexType.get(), rows)
-        module.operation.verify()
-        return str(module)
 
 
 class Placement:

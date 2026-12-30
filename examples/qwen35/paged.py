@@ -5,8 +5,9 @@ from itertools import pairwise
 
 import resources
 import torch
+from iree.compiler import ir, passmanager
 from packed_model import require
-from rules import LIMIT, Rules
+from rules import LIMIT, MLIR, Rules
 from state_boundary import Pin
 from state_ir import Batch, Store, View
 
@@ -17,6 +18,33 @@ STORAGE = {
     "scatter": ("storage.scatter@1", TRANSFER),
     "gather": ("storage.gather@1", TRANSFER),
 }
+
+
+def storage(layout):
+    """Specialize the existing scatter/gather program, including its page address calculation."""
+    rows, order = layout
+    with ir.Context():
+        module = ir.Module.parse((MLIR / "storage.mlir").read_text())
+        fn = ir.SymbolTable(module.operation)["page_rows"]
+        fn.attributes["rsi.bank_order"] = ir.StringAttr.get(order)
+        constant, _ = fn.entry_block.operations
+        constant.attributes["value"] = ir.IntegerAttr.get(ir.IndexType.get(), rows)
+        module.operation.verify()
+        return str(module)
+
+
+PASSES = "builtin.module(inline,canonicalize,cse)"
+
+
+def lower_storage(module, rows, order):
+    # Arbitrary rules can contain a trapping *unused* expression. Restrict DCE to
+    # the known arithmetic and one checked copy in each transfer of this template.
+    if str(module) != storage((rows, order)):
+        return "checked-interpreter"
+    passes = passmanager.PassManager.parse(PASSES)
+    passes.enable_verifier(True)
+    passes.run(module.operation)
+    return PASSES
 
 
 @dataclass(frozen=True)
@@ -42,7 +70,7 @@ class PagedStore(Store):
             "image cursor requires a compatible store",
         )
         super().__init__(model)
-        self.rules = Rules("storage.mlir", STORAGE, text=text)
+        self.rules = Rules("storage.mlir", STORAGE, text=text, transform=lower_storage)
         self.page_rows = self.rules.page_rows()
         self.bank_order = self.rules.bank_order
         self.kv = tuple(i for i, slot in enumerate(model.schema) if slot.mode == "append")

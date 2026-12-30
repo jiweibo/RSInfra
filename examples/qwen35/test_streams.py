@@ -18,7 +18,7 @@ from rules import MLIR
 from streams import Flight, streamed
 from test_core import verify
 from test_packed_model import tiny
-from test_storage import equal_slots
+from test_storage import equal_slots, fail_copy
 
 TEXT = (MLIR / "streams.mlir").read_text()
 
@@ -134,8 +134,11 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(db.free, 2)
 
     def test_fault_after_launch_and_uncertain_drain(self):
-        for obj, name in [(self.db.rules, "scatter"), (Flight, "complete")]:
-            with patch.object(obj, name, side_effect=RuntimeError("fault")), self.assertRaises(RuntimeError):
+        for fault in (
+            fail_copy(self.db, "scatter", "fault"),
+            patch.object(Flight, "complete", side_effect=RuntimeError("fault")),
+        ):
+            with fault, self.assertRaisesRegex(RuntimeError, "fault"):
                 self.plan.step([Work(self.a, (2,))], [0])
             self.assertIs(self.db.view("A"), self.a)
             self.assertEqual(self.db.free, 2)

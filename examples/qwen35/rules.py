@@ -239,7 +239,7 @@ def bind(module, name, *, page_rows=None):
 
 
 class Rules:
-    def __init__(self, filename, contracts, *, text=None):
+    def __init__(self, filename, contracts, *, text=None, transform=None):
         self.text = (MLIR / filename).read_text() if text is None else text
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         with ir.Context():
@@ -259,6 +259,11 @@ class Rules:
                     1 <= page_rows <= 2**31 - 1 and self.bank_order in ("kv", "vk"),
                     "unsupported storage layout",
                 )
+            if transform:
+                self.pipeline = transform(m, page_rows, self.bank_order)
+                m.operation.verify()
+                table = ir.SymbolTable(m.operation)
+                self.lowered = str(m)
             for name, (contract, signature) in contracts.items():
                 fn = table[name]
                 require(
