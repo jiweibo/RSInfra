@@ -25,6 +25,7 @@ from media import Grid
 from media_budget import Budget, Cost
 from packed_binding import ROUTED, SITE, generate
 from packed_model import PackedModel, verify_model
+from paged import PagedBatch
 from plan import Plan
 from prefix_spec import Session
 from rules import LIMIT, MLIR
@@ -199,6 +200,14 @@ class Ownership(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "gather alias"):
                 db._transfer(table, 0, 3, values)
             self.assertFalse(values[db.kv[0]].count_nonzero())
+        # The tiny model's FP32 recurrent slot occupies one BF16 KV row. Its
+        # dtype and rank can change through a view without changing the bytes.
+        values = [torch.zeros_like(x[:1]) for x in slots]
+        values[last] = image.fixed[1].view(torch.bfloat16).view_as(values[last])
+        with self.assertRaisesRegex(ValueError, "gather alias"):
+            db._transfer(table, 0, 1, values)
+        self.assertFalse(values[db.kv[0]].count_nonzero())
+        equal_slots(slots, db.snapshot(view))
         pin = session.remember("A")
         self.assertTrue(db.covers(pin, 3))
         execute = self.model.extend
@@ -368,6 +377,32 @@ class Ownership(unittest.TestCase):
         self.assertTrue(db._poisoned and db._busy and db._quarantine)
         with self.assertRaisesRegex(ValueError, "quarantined"):
             plan._reserve()
+
+    def test_second_delta_is_checked_before_the_first_publish(self):
+        session, _ = self.session()
+        db = session.store
+        a = session.current("A")
+        b = session.open("B")
+        saved = db.snapshot(a.view)
+        free = db.free
+        prepare = PagedBatch._prepare
+
+        def duplicate(batch, pending):
+            first, _ = prepare(batch, pending)
+            return first, first
+
+        # Both decisions and both views are valid. Only the second delta is wrong.
+        with (
+            patch.object(PagedBatch, "_prepare", duplicate),
+            self.assertRaisesRegex(ValueError, "cross-sequence delta"),
+        ):
+            session.step([Work(a.view, (4,)), Work(b, (3,))], [0, 1])
+        self.assertIs(session.current("A"), a)
+        self.assertIs(db.view("A"), a.view)
+        self.assertIs(db.view("B"), b)
+        self.assertEqual(db.free, free)
+        self.assertFalse(db._writers or db._busy or session.engine.history[-1]["published"])
+        equal_slots(saved, db.snapshot(a.view))
 
     def test_stale_second_sequence_stops_publication(self):
         session, _ = self.session()
