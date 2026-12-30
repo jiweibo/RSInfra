@@ -378,6 +378,28 @@ class ChunkTests(unittest.TestCase):
         self.assertEqual((self.m.encoder.calls, live.length, live.cursor.next_axes), (1, 16, (12, 12, 12)))
         self.assertIsNone(live.cursor.feature)
 
+    def test_cold_single_row_uses_prefill_even_after_a_cached_peer(self):
+        # The first cut in real image A is token 32 by itself. The second
+        # segment starts at a nonzero packed offset but its own past is empty.
+        prior = self.db.open("cached")
+        self.s.submit(prior, Prompt((32, 13)))
+        self.s.tick()
+        raw = replace(self.p, tokens=(32, *self.p.tokens[1:]))
+        self.s.submit(self.db.view("cached"), Prompt((32,)))
+        self.s.submit(self.a, raw, readouts=(0,))
+        with patch.object(native, "recurrent", wraps=native.recurrent) as update:
+            mixed = self.s.tick(available=replace(LIMITS, language_rows=2))
+        self.assertEqual(self.s.rounds[-1]["frame"]["past_splits"], (0, 2, 2))
+        self.assertEqual(update.call_count, 18)
+        self.assertEqual(self.db.view("A").cursor.cuts, (1,))
+        single = Chunks(self.m, self.s.budget)
+        single.submit(single.store.open("A"), raw, readouts=(0,))
+        with patch.object(native, "recurrent", wraps=native.recurrent) as update:
+            alone = single.tick(available=replace(LIMITS, language_rows=1))
+        update.assert_not_called()
+        self.assertTrue(torch.equal(mixed["A"], alone["A"]))
+        equal_slots(self.db.snapshot(self.db.view("A")), single.store.snapshot(single.store.view("A")))
+
     def test_three_equal_segments_match_singleton_projection_and_state(self):
         # At [9,12), adding a batch axis before slicing used to produce stride
         # 288 in the mixed batch vs 96 in isolation and a different slot 27.
@@ -397,9 +419,9 @@ class ChunkTests(unittest.TestCase):
             s.submit(db.open(peer), Prompt((3, 4, 5)))
         original = native.delta
 
-        def inspect(c, x, *args):
+        def inspect(c, x, *args, **kwargs):
             self.assertEqual(x.stride(0), x.size(1) * x.size(2))
-            return original(c, x, *args)
+            return original(c, x, *args, **kwargs)
 
         with patch.object(native, "delta", side_effect=inspect):
             packed = s.tick()["Z"]

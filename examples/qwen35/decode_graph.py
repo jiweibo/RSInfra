@@ -187,6 +187,8 @@ class DecodeSession:
         self._select()
 
     def _select(self):
+        if self.length == 0:
+            return  # A cold row must execute the prefill rule before any decode replay.
         cap = capacity_for(self.length, self.buckets)
         if cap is None:
             if self.active is not None:
@@ -219,7 +221,7 @@ class DecodeSession:
         with torch.cuda.nvtx.range("rsi.model") if nvtx else nullcontext():
             if block is None:
                 logits, self.dynamic = self.runner.extend(ids, self.dynamic)
-                self.counts["fallback_capacity"] += 1
+                self.counts["fallback_capacity" if self.length else "fallback_prefill"] += 1
             else:
                 if block.graphs:
                     block.replay(nvtx)

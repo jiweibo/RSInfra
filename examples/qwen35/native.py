@@ -134,9 +134,14 @@ def output_delta(c, x, value, wz, scale, wo):
     return F.linear(mixed.flatten(2), wo)
 
 
-def delta(c, x, history, state, wqkv, kernel, wz, wa, wb, log_rate, bias, scale, wo, *, prefill=chunked):
+def delta(
+    c, x, history, state, wqkv, kernel, wz, wa, wb, log_rate, bias, scale, wo,
+    *, prefill=chunked, has_history=True,
+):
     q, k, v, beta, log_decay, history = project_delta(c, x, history, wqkv, kernel, wa, wb, log_rate, bias)
-    update = recurrent if x.size(1) == 1 else prefill
+    # HF uses the chunk rule for a cold one-row prefill. The two accumulation
+    # orders can round differently even when all incoming state is zero.
+    update = recurrent if has_history and x.size(1) == 1 else prefill
     value, state = update(q, k, v, beta, log_decay, state)
     return output_delta(c, x, value, wz, scale, wo), history, state
 

@@ -225,7 +225,7 @@ static LogicalResult verifyResources(func::FuncOp fn) {
   unsigned state = 0;
   bool routed = tag(fn, "rsi.contract") == "qwen35.packed_extend@2";
   bool neox = tag(fn, "rsi.contract") == "neox.packed_extend@1";
-  Value embedding, head, segments, selector, table, up;
+  Value embedding, head, segments, splits, selector, table, up;
   StringRef targetWeight = "model.language_model.layers.0.mlp.up_proj.weight";
   for (auto arg : fn.getArguments()) {
     unsigned i = arg.getArgNumber();
@@ -250,6 +250,8 @@ static LogicalResult verifyResources(func::FuncOp fn) {
       head = arg;
     if (input && name == "segments")
       segments = arg;
+    if (input && name == "past_splits")
+      splits = arg;
     if (input && name == "adapter_ids")
       selector = arg;
     if (weight && name == targetWeight)
@@ -268,6 +270,10 @@ static LogicalResult verifyResources(func::FuncOp fn) {
         use.getOperandNumber() != 3 + lane || result.getResultNumber() != 1 + lane ||
         result.getType() != arg.getType())
       return fn.emitError("state provenance mismatch for ") << name;
+    // The per-sequence GDN branch and attention reads depend on the exact
+    // segment and history boundaries. Positions and readouts have matching types.
+    if (!segments || !splits || call.getOperand(1) != segments || call.getOperand(2) != splits)
+      return fn.emitError("wrong segment or history source for ") << name;
     auto target = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
     StringRef kind = target ? tag(target, "rsi.contract") : StringRef();
     bool append = kind == (neox ? "neox.packed.attention@1" : "qwen35.packed.full_attention@1");

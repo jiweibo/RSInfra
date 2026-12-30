@@ -241,7 +241,9 @@ def mix(c, full, x, segments, past_splits, first, second, *params):
             out, k, v = native.attention(c, part, k, v, cos[l:r], sin[l:r], *weights)
             pair = [s[0, :, b - a :].transpose(0, 1) for s in (k, v)]
         else:
-            out, conv, rec = native.delta(c, part, first[i : i + 1], second[i : i + 1], *params)
+            out, conv, rec = native.delta(
+                c, part, first[i : i + 1], second[i : i + 1], *params, has_history=b > a
+            )
             pair = [conv, rec]
         results.append((out[0], *pair))
     return tuple(torch.cat(values, dim=0) for values in zip(*results, strict=True))

@@ -135,7 +135,10 @@ class Image:
         self.rows = torch.zeros(self.capacity, dtype=torch.int64, device=device)
         self.segments = torch.tensor([0, 1], dtype=torch.int32, device="cpu")
         self.readout = torch.zeros(1, dtype=torch.int32, device=device)
-        self.splits = torch.tensor([0, 0], dtype=torch.int64, device="cpu")
+        # The host branch in mix is fixed at capture. Every admitted replay has a
+        # positive past. The changing attention length comes from stage and bridge.
+        require(self.view.length > 0, "decode graph requires history")
+        self.splits = torch.tensor([0, self.view.length], dtype=torch.int64, device="cpu")
         self.fixed = {i: torch.zeros_like(t) for i, t in enumerate(db._empty) if i not in db.kv}
         self.params = db.parameters((self.view,)) if model.lora else ()
         self.weights = model.weights
@@ -278,6 +281,7 @@ class Image:
         )
         self.valid = view.length + 1
         require(1 < self.valid <= self.capacity, "graph capacity")
+        self.splits[1] = view.length
         ids = [table[i // db.page_rows][0] * db.page_rows + i % db.page_rows for i in range(view.length)]
         ids.extend([ids[0]] * (self.capacity - view.length))
         self.rows.copy_(torch.tensor(ids, device=self.model.device, dtype=torch.int64))
@@ -424,6 +428,7 @@ class CudaPlan(Plan):
         require(self.image is None and self.engine._scope is None and not self.store._busy, "busy capture")
         require(self.supports_placement(view), "unsupported placement")
         require(self.store.layout[:2] == self.recipe.layout, "unsupported capture layout")
+        require(0 < view.length < self.recipe.capacity, "decode graph requires history and room")
         require(self._match(1) == self.selected, "implementation changed")
         if self.model.device.type != "cuda":
             return None

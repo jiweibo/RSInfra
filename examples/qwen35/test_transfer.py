@@ -309,6 +309,14 @@ class TransferTests(unittest.TestCase):
         self.route.move("A", self.sender, self.sink)
         equal_slots(self.dst.snapshot(self.dst.view("A")), self.before)
 
+    def test_refuse_empty_history_before_freezing(self):
+        v = self.p.open("empty")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            Sender(self.p, self.dst.instance).freeze("empty")
+        self.assertTrue(self.src.is_current(v))
+        self.assertNotIn("empty", self.src.frozen)
+        self.assertNotIn("empty", self.src._busy)
+
     def test_base_selection_and_missing_readout(self):
         self.sender.cancel()
         self.p.open("B")
