@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import lowering
 import torch
+from check_lowering import check, check_step
 from engine_ir import Engine, Work
 from framework import Registry
 from lowering_demo import compile_plan, run
@@ -219,6 +220,22 @@ class Pipeline(unittest.TestCase):
             layer["from"][0], {"slot": "layer3.k", "site": "decoder.layers[3].full_attention", "result": 1}
         )
 
+    def test_offline_checker_rejects_false_launch_and_publication(self):
+        plan = Plan(self.e)
+        plan.step(self.work, [2])
+        row, mapping = observation(plan), origins(plan, programs(plan))
+        for bad, why in [
+            ({"replays": 7}, "eager execution"),
+            ({"backend": "cuda-graph", "guard": "graph"}, "unsupported graph"),
+            ({"model_returns": []}, "missing eager"),
+            ({"private_returns": row["private_returns"][:-1]}, "private completion"),
+            ({"abort": True}, "abort"),
+            ({"published": {"A": 2}}, "wrong visible"),
+            ({"published": {"B": 3}}, "publication"),
+        ]:
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                check_step({**row, **bad}, mapping, plan.bound.digest, DEFAULT)
+
     def test_replay_and_tampering(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -227,8 +244,19 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(summary, run(root / "second", out))
             stages = json.loads((out / "candidate/origins.json").read_text())["stages"]
             self.assertEqual(len(stages), 8)
+            self.assertEqual(check(out / "candidate")["steps"], 2)
+            mapping = out / "candidate/origins.json"
+            original = mapping.read_bytes()
+            data = json.loads(original)
+            data["stage_private"]["layer3"]["from"][0]["result"] = 2
+            mapping.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "wrong update origin"):
+                check(out / "candidate")
+            mapping.write_bytes(original)
             path = out / "candidate/03-private.mlir"
             path.write_text(path.read_text().replace("i64: 1, 0>", "i64: 0, 1>", 1))
+            with self.assertRaisesRegex(ValueError, "stage digest"):
+                check(out / "candidate")
             with (
                 patch.object(Plan, "step", side_effect=AssertionError("early launch")),
                 self.assertRaisesRegex(ValueError, "03-private"),
