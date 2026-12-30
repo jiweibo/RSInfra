@@ -2,6 +2,8 @@
 
 **第一次读 IR**　同一批请求算了四行、读出两行，为什么只提交三行？从 [5 分钟导读](docs/ir-guide.md)开始，再用 [15 分钟在 CPU 上跟跑](docs/ir-walkthrough.md)，无需下载模型。沿[源码导航](docs/ir-walkthrough.md#源码导航)追到提交点后，读 [#19 的体系复审](docs/ir-system-review.md)，了解哪些条件会让状态、历史和输出不一致。
 
+[RFC 0027 · 图文分块的五种额度](docs/media-chunks.md) 从第 34 行续跑一条真实图片请求，分别核对 patch、特征字节、语言行、状态槽与 KV 页。用[七轮 CPU 示例](examples/qwen35/chunk_demo.py)对照复用投影和恢复语言前缀，检查换序、取消与释放。
+
 [RFC 0026 · 媒体归属与两种融合](docs/media-fusion.md) 用同一份 7 行文本和 64 行特征，对照注入后的 71 行语言输入与独立视觉记忆。可运行[无权重算例](examples/qwen35/media_demo.py)检查行映射、可见性和取消后的续接。
 
 [RFC 0025 · 图文输入与增量解码](docs/image-language.md) 从同一张图的 256 个 patch、64 行特征和 71 行语言输入讲到下一次 Decode 为什么从三轴位置 15 开始。[小型 CPU 样例](examples/qwen35/test_image.py) 无需下载权重。[真实图文验证](examples/qwen35/verify_image.py) 在 CPU 与单张 H20 上逐步对照视觉特征、注入、位置、logits 和全部 48 槽。
