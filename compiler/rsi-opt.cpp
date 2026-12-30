@@ -717,6 +717,15 @@ static LogicalResult verifyImageEntry(func::FuncOp fn) {
     if (site == "image_injection") inject = call;
     if (site == "image_positions") rope = call;
     if (site == "decoder.layers[0].input_norm") first = call;
+    if (site.ends_with(".mlp")) {
+      auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+      if (!decl || !decl.isExternal() || call.getNumOperands() != 5 ||
+          call.getOperand(4) != fn.getArgument(2) ||
+          tag(decl, "rsi.contract") != "qwen35.packed.segment_mlp@1" ||
+          tag(decl, "rsi.impl") != "torch.segment_mlp" ||
+          (decl->hasAttr("rsi.selected_site") && tag(decl, "rsi.selected_site") != site))
+        return call.emitOpError("invalid image MLP binding or segment source");
+    }
   }
   if (!embed || embed.getNumResults() != 1 || !embed.getResult(0).hasOneUse() ||
       !inject || inject.getCallee() != "inject" || inject.getNumOperands() != 3 ||
@@ -870,8 +879,17 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     if (!fn.isExternal() || !fn->hasAttr("rsi.native") || !rows ||
         tag(fn, "rsi.selected_site").empty() || tag(fn, "rsi.impl").empty() ||
         tag(fn, "rsi.target").empty() || tag(fn, "rsi.artifact").size() != 64 ||
-        (contract != "qwen35.packed.mlp@1" && contract != "qwen35.packed.lora_mlp@1"))
+        (contract != "qwen35.packed.mlp@1" && contract != "qwen35.packed.lora_mlp@1" &&
+         contract != "qwen35.packed.segment_mlp@1"))
       return fn.emitError("incomplete packed binding");
+    if (contract == "qwen35.packed.segment_mlp@1") {
+      auto type = fn.getFunctionType();
+      if (rows.size() != 1 || rows[0] != 1 || type.getNumInputs() != 5 ||
+          type.getNumResults() != 1 || type.getInput(0) != type.getResult(0) ||
+          tag(fn, "rsi.impl") != "torch.segment_mlp" ||
+          tag(fn, "rsi.selected_site") != "decoder.layers[0].mlp")
+        return fn.emitError("invalid single-row image binding");
+    }
     int64_t last = 0;
     for (int64_t row : rows.asArrayRef()) {
       if (row <= last || row >= (int64_t{1} << 31))
