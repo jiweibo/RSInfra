@@ -8,6 +8,7 @@ import unittest
 from dataclasses import astuple, replace
 from unittest.mock import patch
 
+import native
 import torch
 from chunk_demo import exercise
 from chunk_schedule import Chunks
@@ -21,6 +22,7 @@ from test_core import verify
 from test_image import reduced, sample
 from test_media import transform
 from test_storage import equal_slots
+from vision import END, IMAGE, START
 
 RULES = (MLIR / "media-schedule.mlir").read_text()
 ROUND = (MLIR / "media-step.mlir").read_text()
@@ -375,6 +377,38 @@ class ChunkTests(unittest.TestCase):
         live = self.db.view("A")
         self.assertEqual((self.m.encoder.calls, live.length, live.cursor.next_axes), (1, 16, (12, 12, 12)))
         self.assertIsNone(live.cursor.feature)
+
+    def test_three_equal_segments_match_singleton_projection_and_state(self):
+        # At [9,12), adding a batch axis before slicing used to produce stride
+        # 288 in the mixed batch vs 96 in isolation and a different slot 27.
+        limit = Cost(32, 512, 9, 288, 192)
+        s = Chunks(self.m, Budget(limit, 5), cap=3)
+        db = s.store
+        first, second = (sample("Z", v).images[0] for v in (1, -1))
+        first = replace(first, span=replace(first.span, start=1, end=5))
+        second = replace(second, ordinal=1, span=replace(second.span, start=10, end=14))
+        picture = (START, *(IMAGE,) * 4, END)
+        p = Prompt((*picture, 44, 74, 30, *picture, 42), (first, second))
+        s.submit(db.open("Z"), p, readouts=(9, 9))
+        for n in (3, 3, 1, 2):
+            s.tick(available=replace(limit, language_rows=n))
+        prefix = db.save(db.view("Z"))
+        for peer in ("X", "Y"):
+            s.submit(db.open(peer), Prompt((3, 4, 5)))
+        original = native.delta
+
+        def inspect(c, x, *args):
+            self.assertEqual(x.stride(0), x.size(1) * x.size(2))
+            return original(c, x, *args)
+
+        with patch.object(native, "delta", side_effect=inspect):
+            packed = s.tick()["Z"]
+        state = db.snapshot(db.view("Z"))
+        s.cancel(db.view("Z"))
+        s.resume(db.open("alone", checkpoint=prefix))
+        single = s.tick()["alone"]
+        self.assertTrue(torch.equal(packed, single))
+        equal_slots(state, db.snapshot(db.view("alone")))
 
     def test_lease_and_view_identity(self):
         for old, new in [

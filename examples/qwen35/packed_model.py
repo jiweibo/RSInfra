@@ -228,7 +228,9 @@ def mix(c, full, x, segments, past_splits, first, second, *params):
     for i, ((l, r), (a, b)) in enumerate(
         zip(pairwise(segments.tolist()), pairwise(past_splits.tolist()), strict=True)
     ):
-        part = x[None, l:r]
+        # Slice first so the singleton batch stride matches an isolated request.
+        # Adding it before slicing can change BF16 linear projections in a mixed batch.
+        part = x[l:r].unsqueeze(0)
         if full:
             k, v = (s[a:b].transpose(0, 1).unsqueeze(0).contiguous() for s in (first, second))
             cos, sin, *weights = params
