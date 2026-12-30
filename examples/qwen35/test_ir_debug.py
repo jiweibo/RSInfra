@@ -47,8 +47,16 @@ class Viewer(unittest.TestCase):
 
     def test_standard_library_offline_and_repeatable(self):
         html = self.directory / "out.html"
-        command = [sys.executable, "-I", "-S", app.__file__, "--output", str(html)]
+        root = self.directory / "ir"
+        command = [sys.executable, "-I", "-S", app.__file__, "--output", str(html), "--ir-dir", str(root)]
         subprocess.run(command, check=True, cwd=self.directory, capture_output=True)
+        files = list(root.glob("*/*.mlir"))
+        self.assertEqual(len(files), 34)
+        for path in files:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(actual, self.sample[int(path.parent.name)]["stages"][path.stem])
+        with self.assertRaises(FileExistsError):
+            app.export_ir(root, self.sample)
         page = html.read_text()
         self.assertEqual(page, app.render(self.sample, bundled=True))
         self.assertNotEqual(

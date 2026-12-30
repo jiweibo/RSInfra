@@ -94,6 +94,21 @@ def render(runs, *, bundled=False):
     )
 
 
+def export_ir(root, runs):
+    """Export the exact inspected bytes, without opening paths from the manifest."""
+    root.mkdir(parents=True)
+    for i, run in enumerate(runs):
+        dest = root / str(i)
+        dest.mkdir()
+        # Keys come from check_lowering.STAGES or the pinned, reviewed example.
+        for stage, text in run["ir"].items():
+            data = text.encode()
+            if Path(stage).name != stage or hashlib.sha256(data).hexdigest() != run["stages"][stage]:
+                raise ValueError("unexpected IR filename or contents")
+            with (dest / (stage + ".mlir")).open("xb") as out:
+                out.write(data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -102,6 +117,7 @@ def main():
     parser.add_argument(
         "--media-trace", type=Path, help="trace_media.sh root, including probe and NVTX summaries"
     )
+    parser.add_argument("--ir-dir", type=Path, help="also export the verified stage MLIR into a new directory")
     parser.add_argument("--output", type=Path, required=True, help="new HTML file")
     args = parser.parse_args()
     bundled = not (args.archive or args.media_trace)
@@ -117,6 +133,10 @@ def main():
             if args.media_trace:
                 runs.append(project(args.media_trace, trace=True))
         page = render(runs, bundled=bundled)
+        if args.ir_dir:
+            if args.output.exists():
+                raise FileExistsError(args.output)
+            export_ir(args.ir_dir, runs)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("x", encoding="utf-8", newline="\n") as out:
             out.write(page)
