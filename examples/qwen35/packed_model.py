@@ -222,6 +222,10 @@ def segment_rms(x, weight, segments, *, eps):
     return torch.cat([native.rms(x[None, l:r], weight, eps)[0] for l, r in pairwise(segments.tolist())])
 
 
+def segment_mlp(x, gate, up, down, segments):
+    return torch.cat([native.mlp(x[l:r], gate, up, down) for l, r in pairwise(segments.tolist())])
+
+
 def mix(c, full, x, segments, past_splits, first, second, *params):
     """Only the stateful mixer sees segment boundaries. KV results contain new rows only."""
     results = []

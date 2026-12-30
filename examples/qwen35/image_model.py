@@ -8,7 +8,6 @@ from itertools import pairwise
 from types import MappingProxyType
 
 import model_ir
-import native
 import numpy as np
 import torch
 from engine_ir import FRAME, Engine, Work
@@ -21,6 +20,7 @@ from packed_model import (
     PackedModel,
     check_slots,
     require,
+    segment_mlp,
     segment_rms,
     validate_tokens,
 )
@@ -137,8 +137,8 @@ def describe(images):
     )
 
 
-def project(model, view, request):
-    """Validate a complete prompt or a text-only continuation and compute local T/H/W coordinates."""
+def project(model, view, request, *, history_only=False):
+    """Compute local T/H/W. Only a retained history may omit both pixels and a feature lease."""
     ids, images = request.tokens, request.images
     c = model.c
     require(type(view) is ImageView and type(view.cursor) is Cursor, "missing image cursor")
@@ -162,6 +162,7 @@ def project(model, view, request):
         type(images) is tuple and (not view.length or not images), "images require a complete initial prompt"
     )
     prepared = request.feature is not None
+    require(not history_only or (images and not prepared and not view.length), "not an image history")
     require(not prepared or images, "feature without media")
     axes, rows, spans = [], [], []
     first, pos = 0, old.next_position
@@ -196,7 +197,7 @@ def project(model, view, request):
         require(t == 1 and m == 2 and h % m == w % m == 0 and h * w <= 65536, "unsupported grid or merge")
         patches, n, advance = model.layout.geometry(h, w, m)
         require((patches, n, advance) == (h * w, h * w // (m * m), max(h, w) // m), "bad image geometry")
-        if prepared:
+        if prepared or history_only:
             require(item.patches is None, "ambiguous precomputed media")
         else:
             require(
@@ -309,10 +310,6 @@ def mrope(c, axes):
     # The pinned [11,11,10] interleaves all 32 frequencies as T,H,W,...,T,H.
     phase = (axes[i % 3].T.float() * inv).repeat(1, 2)
     return phase.cos().bfloat16(), phase.sin().bfloat16()
-
-
-def segment_mlp(x, gate, up, down, segments):
-    return torch.cat([native.mlp(x[l:r], gate, up, down) for l, r in pairwise(segments.tolist())])
 
 
 class ImageModel(PackedModel):
