@@ -1,0 +1,148 @@
+:root {
+  color-scheme: light;
+  --ink: #15243c; --muted: #53647c; --line: #dce3eb; --paper: #fff;
+  --blue: #214ab1; --tint: #edf3ff; --good: #076c56; --warn: #904600; --bad: #b02a3b;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif;
+  background: #f2f5f9; color: var(--ink);
+}
+* {box-sizing: border-box; min-width: 0}
+body, h1, h2, h3, p, pre, dl, dd {margin: 0}
+body {overflow-wrap: anywhere}
+button, select, input {font: inherit; color: inherit; background: var(--paper); border: 1px solid #c9d3e1; border-radius: 7px; padding: 7px 11px; max-width: 100%}
+button, select, summary {cursor: pointer}
+button {font-weight: 550}
+button:disabled {opacity: .42; cursor: default}
+button:enabled:hover, button[aria-pressed=true] {border-color: #84a2de; color: var(--blue); background: var(--tint)}
+:focus-visible {outline: 3px solid #ce7300; outline-offset: 2px}
+[hidden] {display: none !important}
+code, pre, kbd {font: 13px/1.65 var(--mono)}
+code {white-space: pre-wrap}
+h1, h2, h3 {font-size: 16px; line-height: 1.45; font-weight: 650}
+h3 {font-size: 14px; margin: 20px 0 8px}
+small, footer, label, dt, .muted, .line > span:first-child {color: var(--muted); font-size: 13px}
+label {display: grid; gap: 5px; align-content: start}
+label :is(select, input) {width: 100%; color: var(--ink); font-size: 14px; height: 39px}
+.line {display: flex; align-items: center; flex-wrap: wrap; gap: 8px}
+.line > h2, .shortcuts > span, .spread > :first-child {margin-right: auto}
+.wrap {width: min(1456px, 96%); margin: auto}
+header {background: #12233f; color: white}
+header .wrap {height: 60px; gap: 12px}
+header strong {letter-spacing: .01em; font: bold 19px var(--mono)}
+header h1 {border-left: 1px solid #51627d; padding-left: 13px; font-weight: 500; margin-right: auto}
+.logo {display: inline-block; width: 23px; height: 23px; transform: rotate(45deg) scale(.84); border-radius: 4px; background: linear-gradient(135deg, #86dbdc 0 27%, transparent 27% 37%, #81abff 37% 63%, transparent 63% 73%, #c3d9ff 73%)}
+#edition {color: #c2d3eb; font-size: 13px}
+header button {border: 1px solid #546884; background: #223654; font-size: 13px; padding: 6px 11px}
+#runs {display: flex; gap: 10px; margin: 20px 0 16px; flex-wrap: wrap}
+#runs button {flex: 1 1 200px; text-align: left; padding: 11px 16px; border-radius: 10px; display: grid; gap: 3px; border-color: var(--line)}
+#runs button[aria-pressed=true] {box-shadow: inset 0 0 0 1px #426de0; border-color: #426de0; background: #f8fbff}
+#runs strong {font-size: 15px}
+#runs small {font-weight: 400}
+.layout {display: grid; grid-template-columns: 245px 1fr; align-items: start; gap: 16px}
+aside, section {border-radius: 12px; background: white; border: 1px solid var(--line); box-shadow: 0 2px 3px #13285304}
+aside {padding: 16px}
+aside .line button {padding: 3px 9px; font-size: 16px}
+aside label {margin: 12px 0 16px}
+#steps {display: grid; gap: 6px; max-height: 55vh; overflow: auto; margin: -4px; padding: 4px}
+#steps button {display: grid; grid-template-columns: 32px 1fr; align-items: center; text-align: left; border-color: transparent; padding: 10px 9px; gap: 2px 6px}
+#steps button[aria-pressed=true] {border-color: #baccf3}
+#steps code {grid-row: span 2; font-weight: bold; color: var(--muted)}
+#steps small {font-weight: 400; font-size: 12px}
+#totals {margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px}
+#totals strong {display: block; color: var(--ink); margin-bottom: 5px}
+#summary {padding: 18px 22px; margin-bottom: 16px}
+#summary h2 {font-size: 19px}
+.metrics {display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 16px 0}
+.metrics div + div {border-left: 1px solid var(--line); padding-left: 14px}
+dd {font: 650 18px/1.7 var(--mono)}
+.pill {display: inline-block; font-size: 12px; font-weight: 600; border-radius: 5px; padding: 3px 8px; background: #eef1f6; color: var(--muted)}
+.good {color: var(--good); background: #e2f6ef}
+.warn {color: var(--warn); background: #fff2de}
+.bad {color: var(--bad); background: #ffebed}
+.info {color: var(--blue); background: var(--tint)}
+.notice {border-radius: 7px; padding: 10px 13px; font-size: 13px; margin-top: 10px}
+#tabs {display: flex; gap: 22px; padding: 0 22px; border-bottom: 1px solid var(--line)}
+#tabs button {padding: 13px 2px; border-radius: 0; border: 0; border-bottom: 3px solid transparent; color: var(--muted); background: transparent}
+#tabs button[aria-pressed=true] {border-color: var(--blue); color: var(--blue)}
+.pad {padding: 16px 22px 22px}
+#filters {display: grid; align-items: end; grid-template-columns: 110px 1fr 2fr; gap: 12px}
+#site {font: 13px var(--mono)}
+.shortcuts {margin: 10px 0 16px}
+.shortcuts button, .link {color: var(--blue); background: transparent; border-color: transparent; padding: 3px 6px; font-size: 13px}
+.title {padding: 13px 0; border-top: 1px solid var(--line)}
+.title code {font-size: 15px; font-weight: 600}
+.chain {display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin: 8px 0 12px}
+.chain button {position: relative; display: grid; gap: 4px; align-content: start; text-align: left; background: #f7f9fc; padding: 12px; border-color: var(--line)}
+.chain button + button::before {content: '→'; color: #667d9c; position: absolute; left: -17px; top: 50%; transform: translateY(-50%)}
+.chain code, .chain strong {font: bold 14px/1.4 var(--mono); color: var(--blue)}
+.chain small {font-weight: 450}
+.grid, .panes {display: grid; grid-template-columns: 1fr 1fr; gap: 16px}
+.list {border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; margin-bottom: 8px}
+.list + .list {margin-top: 7px}
+.list p, .list code {display: block; margin: 4px 0}
+.read {display: grid; grid-template-columns: 36px 64px 1fr; padding: 6px 0; gap: 6px; font: 12px/1.6 var(--mono)}
+.read + .read {border-top: 1px solid #edf1f7}
+.actions {margin: 10px 0; display: flex; gap: 8px; flex-wrap: wrap}
+.actions button {font-size: 13px; padding: 6px 10px}
+.stack {display: flex; flex-flow: row wrap; gap: 5px; margin-bottom: 8px}
+.stack code {padding: 3px 7px; border-radius: 5px; border: 1px solid var(--line); font-size: 12px}
+.stack .good {border-color: #bbe4d9}
+pre {background: #13233c; color: #e5edf9; white-space: pre-wrap; border-radius: 8px; padding: 15px; max-height: 58vh; overflow: auto; tab-size: 2}
+pre span {display: block; padding: 3px 7px}
+pre .minus {background: #572738; color: #ffe7eb}
+pre .plus {background: #14483f; color: #d3ffec}
+.panes pre {margin-top: 10px; font-size: 12px; padding: 8px; max-height: 56vh}
+.panes small {display: block; margin: 7px 0}
+summary {color: var(--blue); padding: 10px 0}
+dialog {width: min(860px, 94vw); max-height: 88vh; padding: 20px; color: var(--ink); border: 0; border-radius: 14px}
+dialog::backdrop {background: #10203b80}
+#detail, #detail pre, #detail p {margin-top: 12px}
+footer {padding: 18px 2px 32px}
+@media (max-width: 1060px) {
+  .layout {grid-template-columns: 205px 1fr; gap: 10px}
+  .metrics {grid-template-columns: repeat(3, 1fr)}
+  .metrics div + div {border: 0; padding-left: 0}
+  .pad, #summary, aside {padding: 14px}
+  #runs button {flex-basis: 21%; padding: 10px}
+  .chain {gap: 16px}
+  .chain button {padding: 9px}
+  .chain button + button::before {left: -16px}
+  .grid {grid-template-columns: 1fr; gap: 0}
+}
+@media (max-width: 820px) {
+  .layout {grid-template-columns: 1fr}
+  #runs {margin: 12px 0; gap: 7px}
+  #runs button {flex-basis: 40%}
+  aside {display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 10px}
+  aside label {margin: 0}
+  #steps, #totals {grid-column: 1/-1}
+  #steps {display: flex; overflow: auto}
+  #steps button {flex: 0 0 166px; padding: 7px 6px; border-color: var(--line)}
+  #totals {margin: 0; padding: 6px 0 0; font-size: 12px}
+  #totals strong {display: inline; margin-right: 6px}
+  #edition {display: none}
+  #summary {margin-bottom: 10px}
+}
+@media (max-width: 600px) {
+  .wrap {width: calc(100% - 20px)}
+  header .wrap {gap: 7px; height: 51px}
+  header strong {font-size: 16px}
+  header h1 {font-size: 15px; padding-left: 8px}
+  h2, #summary h2, #runs strong {font-size: 14px}
+  .pad, aside, #summary {padding: 11px}
+  #runs button {padding: 8px 10px}
+  #runs small, .muted, label, dt, small {font-size: 12px}
+  #tabs {padding: 0 10px; gap: 15px}
+  #tabs button {font-size: 13px}
+  #filters {grid-template-columns: 90px 1fr; gap: 7px}
+  #filters label:last-child {grid-column: 1/-1}
+  .metrics {grid-template-columns: 1fr 1fr; gap: 6px; margin: 10px 0}
+  dd {font-size: 16px}
+  .chain {grid-template-columns: 1fr 1fr}
+  .chain button:nth-child(3)::before {content: none}
+  .panes {grid-template-columns: 1fr}
+  .title code {font-size: 13px}
+  .line {gap: 5px}
+  .shortcuts button, .actions button, .link {font-size: 12px}
+  .read {grid-template-columns: 30px 52px 1fr}
+}

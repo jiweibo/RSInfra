@@ -1,6 +1,8 @@
 # RSInfra：可持续自优化的推理引擎
 
-[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0032 · Lowering Pipeline](docs/lowering-pipeline.md) 跟踪同一份语义 IR 的两种计划，说明如何核对选中的 MLP、私有状态写入与真实设备调用。可用[无权重示例](examples/qwen35/lowering_demo.py)重放，或用[离线检查器](examples/qwen35/check_lowering.py)复核阶段和来源。
+[RSInfra IR Specification](docs/ir-specification.md) 汇总可运行的规范。[RFC 0033 · 离线 IR 调试](docs/ir-debugging.md) 从 `layer3.k` 追到物理区，比较两份 MLP 计划，逐步查看取消、Graph 发射和显式恢复。运行 `python3 -I -S examples/qwen35/ir_debug.py --output build/ir-debug.html`，直接打开生成的 HTML。[上手示例](examples/ir-debug/README.md)只需 Python 标准库，无需权重、GPU 或联网。
+
+[RFC 0032 · Lowering Pipeline](docs/lowering-pipeline.md) 跟踪同一份语义 IR 的两种计划，说明如何核对选中的 MLP、私有状态写入与真实设备调用。可用[无权重示例](examples/qwen35/lowering_demo.py)重放，或用[离线检查器](examples/qwen35/check_lowering.py)复核阶段和来源。
 
 [RFC 0031 · 状态交接与恢复](docs/state-transfer.md)通过一次试算 4 项、只接受 2 项的实例，说明哪些状态能恢复、何时重放、谁有权继续写。参见[三项 P0 联合验收清单](docs/ir-specification.md#三项-p0-联合验收清单)。
 

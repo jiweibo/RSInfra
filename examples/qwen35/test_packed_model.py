@@ -15,7 +15,7 @@ from packed_model import Frame, PackedModel, slot_specs, verify_model
 from test_import import fixture
 
 
-def tiny():
+def tiny_config():
     raw = fixture()
     raw["text_config"].update(
         hidden_size=32,
@@ -29,7 +29,11 @@ def tiny():
         num_key_value_heads=1,
         max_position_embeddings=128,
     )
-    c = config(raw)
+    return config(raw)
+
+
+def tiny():
+    c = tiny_config()
     generator = torch.Generator().manual_seed(42)
     weights = {
         key: (torch.randn(shape, generator=generator) * 0.08).bfloat16() for key, shape in specs(c).items()

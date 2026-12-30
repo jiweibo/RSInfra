@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{{js-hash}}'; style-src 'sha256-{{css-hash}}'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>RSInfra · IR 调试器</title>
+<style>{{style}}</style>
+</head>
+<body>
+<header><div class="wrap line"><span class="logo" aria-hidden="true"></span><strong>RSInfra</strong><h1>IR 调试器</h1><span id="edition"></span><button id="help">使用说明</button></div></header>
+<main class="wrap">
+  <noscript>请在浏览器中允许本地 JavaScript，页面无需联网。</noscript>
+  <nav id="runs" aria-label="选择执行计划"></nav>
+  <div class="layout">
+    <aside>
+      <div class="line"><h2>执行步骤</h2><button id="prev" title="上一步（←）" aria-label="上一步">←</button><button id="next" title="下一步（→）" aria-label="下一步">→</button></div>
+      <label>请求与代次<select id="request"></select></label>
+      <nav id="steps" aria-label="步骤列表"></nav>
+      <div id="totals"></div>
+    </aside>
+    <div class="workspace">
+      <section id="summary" aria-label="步骤概况" aria-live="polite"></section>
+      <section class="body">
+        <nav id="tabs" aria-label="查看方式">
+          <button id="trace">调用追踪</button><button id="events">执行与发布</button><button id="compare">IR 对比</button>
+        </nav>
+        <div class="pad">
+          <div id="filters">
+            <label>层<select id="layer"></select></label>
+            <label>查找算子或状态<input id="query" type="search" autocomplete="off" placeholder="layer3.k 或 mlp"></label>
+            <label>调用点<select id="site"></select></label>
+          </div>
+          <div class="line shortcuts" id="shortcuts"><span id="matches" role="status"></span><button id="jumpK">追踪 layer3.k</button><button id="jumpM">比较 MLP</button></div>
+          <div id="content"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+  <footer id="foot"></footer>
+</main>
+<dialog id="dialog" aria-labelledby="heading"><div class="line"><h2 id="heading"></h2><button id="close">关闭</button></div><div id="detail"></div></dialog>
+<script id="data" type="application/json">{{data}}</script>
+<script>{{script}}</script>
+</body>
+</html>

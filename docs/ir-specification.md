@@ -10,8 +10,9 @@
 | 哪一代权重、状态和特征可读，谁能写，何时完成 | [第二章 · Resource 与 Effect，RFC 0030](resource-effects.md) · [权限和特征读取](../examples/mlir/resources.mlir) · [实例检查](../examples/qwen35/resources.py) · [无权重运行](../examples/qwen35/resource_demo.py) | P0 第二项 |
 | 哪些输入和状态足以从切点继续，谁能发布 | [第三章 · State Transfer，RFC 0031](state-transfer.md) · [恢复规则](../examples/mlir/state-recovery.mlir) · [共同终点](../examples/qwen35/state_boundary.py) · [无权重运行](../examples/qwen35/state_demo.py) | P0 第三项 |
 | 同一语义可以如何执行，哪个调用真的返回、提交和发布了 | [第四章 · Lowering Pipeline，RFC 0032](lowering-pipeline.md) · [状态写入](../examples/mlir/private-stage.mlir) · [转换](../examples/qwen35/lowering.py) · [无权重重放](../examples/qwen35/lowering_demo.py) · [离线检查](../examples/qwen35/check_lowering.py) | P1 第一项 |
+| 如何定位一次调用的绑定、读写、提交与缺失证据 | [第五章 · 离线调试，RFC 0033](ir-debugging.md) · [打开示例](../examples/ir-debug/README.md) · [页面生成](../examples/qwen35/ir_debug.py) · [证据校验](../examples/qwen35/debug_archive.py) | P1 第二项 |
 
-一次调用按 `模型族与版本 → 声明与绑定 → 冻结请求 → 切分与选行 → 计算和暂存 → 决定与发布` 阅读。[导读](ir-guide.md)和[跟跑](ir-walkthrough.md)说明为何计算、读出、提交可以分别是 4、2、3 行。第一章定义模型看得见的量。第二章约束每一步的资源使用。第三章用同一套完整性判据决定能否续跑。第四章规定如何把这些约束保留到执行计划、实际调用和发布记录中。
+一次调用按 `模型族与版本 → 声明与绑定 → 冻结请求 → 切分与选行 → 计算和暂存 → 决定与发布` 阅读。[导读](ir-guide.md)和[跟跑](ir-walkthrough.md)说明为何计算、读出、提交可以分别是 4、2、3 行。第一章定义模型看得见的量。第二章约束每一步的资源使用。第三章用同一套完整性判据决定能否续跑。第四章规定如何把这些约束保留到执行计划、实际调用和发布记录中。第五章定义如何从归档复核这些记录，并指出未知范围。
 
 ## 第二章 · Resource 与 Effect
 
@@ -82,6 +83,20 @@
 | 发射与可见状态可以分别复核 | [归档](../examples/qwen35/lowering_evidence.py) 的 `lowering@1` 用阶段摘要、调用点和结果号连接实际返回、回放计数与发布。物理活动另取 [Nsight 证据](../examples/qwen35/trace_media.sh)。已提交的工作失败时中止，确认排空才能显式从旧边界重试 |
 
 [复现步骤](lowering-pipeline.md#7-可复现实验)和[验收边界](lowering-pipeline.md#8-验收结果和证据边界)区分注册验证、宿主转换、CPU 对照和设备实测。
+
+## 第五章 · 离线调试
+
+[RFC 0033](ir-debugging.md) 复用第四章的 `lowering@1`。用[标准库生成器](../examples/qwen35/ir_debug.py)查看随附示例，或从 Qwen3.5 packed 文本和已交接的图文 Decode 归档重新生成。调试页面只读，不能签发状态许可或触发模型执行。
+
+| 要复核的事实 | 可接受的证据 |
+|---|---|
+| 站点和绑定 | 先核对阶段顺序、原文摘要和契约。使用 `(函数, rsi.site, 结果号)` 经 SSA 对应到完整返回号、槽名和实际布局。比较不同计划需核实三份语义输入相同 |
+| 请求和步骤 | `(归档, 步骤下标, 视图序号)` 唯一定位本次消费。按 `(seq, epoch)` 串联长度与版本。各段的 KV 位置从已提交长度开始，图文的旋转轴另读 `frame.axes`。不能用 71 行历史覆盖旋转位置 15 |
+| 实际读写与发布 | 按 `fields.uses` 查看输入，按请求顺序核对私有组返回。`published` 只含完成后可见的新终点。取消、丢弃、中止各自保留旧长度。空发布集合不能证明设备排空 |
+| 提交、完成和回退 | 计划中的段数、运行时 `submit_returns` 和独立采集分别显示。守卫拒绝后可在发射前走 eager，首段提交后中止则禁止同次重发。只有已建立窗口映射的步骤才显示独立发射次数 |
+| 证据空缺与冲突 | 无执行记录时仅显示计划。无外部采集时独立设备活动为未知。已有记录与版本、来源、完成、发布或窗口矛盾时拒绝生成。检查一致性不能认证记录出处 |
+
+[图文七步](ir-debugging.md#5-图文位置和设备窗口)中，三个正式步骤各有 7 次运行时提交，只有后两步各有 7 次独立发射。首段后注错没有发布。见[复现命令](ir-debugging.md#7-复现与核对)与[测试](../examples/qwen35/test_ir_debug.py)。
 
 ## 如何判定符合
 
