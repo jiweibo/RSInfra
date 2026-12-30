@@ -161,7 +161,28 @@ if __name__ == "__main__":
     run(run(streams))
     run(streams.replace("%writes, %done)", "%writes, %read)"), "broken stream dependency at stage")
     run(streams.replace("%scores, %ready)", "%scores, %pending)"), "broken stream dependency at finish")
+    private = (FIXTURES / "private-stage.mlir").read_text()
+    run(run(private))
+    for old, new, why in [
+        ("plan.stage@1", "plan.stage@2", "invalid private stage ABI"),
+        ("%a, %segments", "%batch, %segments", "broken private stage dependency"),
+        ("%k, %v)", "%v, %k)", "broken private stage dependency"),
+        ("write.private", "write.committed", "invalid private stage import"),
+        ("host.append", "host.replace", "wrong private update"),
+        ("layer1.k", "layer1.v", "wrong state result or bank"),
+        ("i64: 3, 4", "i64: 4, 3", "wrong state result or bank"),
+        ("i64: 1, 0", "i64: 0, 1", "wrong state result or bank"),
+        ("return %b", "return %a", "expected final private stage ticket"),
+    ]:
+        run(private.replace(old, new, 1), why)
     pair = (FIXTURES / "stage-pair.mlir").read_text()
+    packed = pair.replace("@one", "@stage").replace("layer3", "layer0").replace(
+        '"state.pair@1"', '"state.packed@1", rsi.layers = 1 : i64'
+    )
+    run(run(packed))
+    run(packed.replace("1 : i64", "2 : i64"), "invalid packed state signature")
+    run(packed.replace("layer0", "layer1"), "unexpected packed state group")
+    run(packed.replace("xbf16", "xf32"), "unexpected packed state group or dtype")
     if "rsi.stage_pair" not in run(run(pair)):
         raise AssertionError("staged write was lost")
     run(pair.replace('"append"', '"commit"'), "expected append or replace")

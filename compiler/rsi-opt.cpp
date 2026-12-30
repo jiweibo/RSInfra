@@ -104,13 +104,19 @@ LogicalResult StagePair::verify() {
     return t.getRank() > 0 && t.isDynamicDim(0) &&
            t.getShape().drop_front() == shape;
   };
+  auto fn = (*this)->getParentOfType<func::FuncOp>();
+  auto contract = fn ? fn->getAttrOfType<StringAttr>("rsi.contract") : StringAttr();
+  bool packed = contract && contract.getValue() == "state.packed@1";
+  auto positiveTail = [](RankedTensorType t, int64_t rank) {
+    return t.getRank() == rank && t.isDynamicDim(0) &&
+           llvm::all_of(t.getShape().drop_front(), [](int64_t n) { return n > 0; });
+  };
   if (getUpdate().getKind() == "append") {
-    if (x != y || x.getRank() != 3 || !x.isDynamicDim(0) ||
-        x.getDimSize(1) <= 0 || x.getDimSize(2) <= 0)
+    if (x != y || !positiveTail(x, 3))
       return emitOpError("expected a packed KV pair");
-  } else if (!x.getElementType().isBF16() || !tail(x, {6144, 4}) ||
-             !tail(y, {16, 128, 128}) ||
-             !y.getElementType().isF32()) {
+  } else if (!x.getElementType().isBF16() || !y.getElementType().isF32() ||
+             (packed ? !positiveTail(x, 3) || !positiveTail(y, 4)
+                     : !tail(x, {6144, 4}) || !tail(y, {16, 128, 128}))) {
     return emitOpError("expected a GDN window and FP32 recurrence");
   }
   return success();
@@ -141,7 +147,10 @@ static LogicalResult verifyStage(func::FuncOp fn, StringRef contract) {
     return a && a.getType().isInteger(64) ? a.getInt() : -1;
   };
   // The legacy Qwen contract keeps its exact checkpoint constraints.
-  unsigned count = dense ? fn.getNumResults() : qwen ? 24 : 1;
+  bool packed = contract == "state.packed@1";
+  unsigned count = (dense || packed) ? fn.getNumResults() : qwen ? 24 : 1;
+  if (packed && (!count || dimension("rsi.layers") != count || fn.getName() != "stage"))
+    return fn.emitError("invalid packed state signature");
   if (dense && (!count || dimension("rsi.layers") != count ||
                 dimension("rsi.heads") <= 0 || dimension("rsi.width") <= 0))
     return fn.emitError("invalid KV dimensions");
@@ -160,7 +169,10 @@ static LogicalResult verifyStage(func::FuncOp fn, StringRef contract) {
     StringRef group = op.getView().getType().getGroup();
     bool kv = op.getUpdate().getKind() == "append";
     auto first = op.getFirst().getType();
-    if (dense) {
+    if (packed) {
+      if (group != "layer" + std::to_string(i) || !first.getElementType().isBF16())
+        return op.emitOpError("unexpected packed state group or dtype");
+    } else if (dense) {
       if (!kv || group != "layer" + std::to_string(i) || !first.getElementType().isF32() ||
           first.getDimSize(1) != dimension("rsi.heads") || first.getDimSize(2) != dimension("rsi.width"))
         return op.emitOpError("unexpected KV group or layout");
@@ -213,6 +225,67 @@ static LogicalResult verifyAttention(func::FuncOp fn, AttendAppend op) {
 static StringRef tag(Operation *op, StringRef name) {
   auto attr = op->getAttrOfType<StringAttr>(name);
   return attr ? attr.getValue() : StringRef();
+}
+
+// The batch-local ticket carries the checked views and exclusive leases. Only
+// the host can resolve it. Re-derive every result index and physical bank.
+static LogicalResult verifyPrivateStage(func::FuncOp fn) {
+  StringRef order = tag(fn, "rsi.bank_order");
+  unsigned n = fn.getNumArguments();
+  if (tag(fn, "rsi.contract") != "plan.stage@1" || fn.getName() != "stage_private" ||
+      (order != "kv" && order != "vk") || !fn.getBody().hasOneBlock() ||
+      n < 4 || n % 2 || !fn.getArgument(0).getType().isIndex() ||
+      fn.getNumResults() != 1 || !fn.getResultTypes()[0].isIndex())
+    return fn.emitError("invalid private stage ABI");
+  auto segments = dyn_cast<RankedTensorType>(fn.getArgument(1).getType());
+  if (!segments || segments.getRank() != 1 || !segments.isDynamicDim(0) ||
+      !segments.getElementType().isSignlessInteger(32))
+    return fn.emitError("expected packed segments");
+  Value ticket = fn.getArgument(0);
+  auto it = fn.front().begin();
+  int64_t nextBank = 0;
+  for (unsigned base = 2; base < n; base += 2) {
+    auto call = dyn_cast<func::CallOp>(&*it);
+    if (!call || call.getNumOperands() != 4 || call.getNumResults() != 1 ||
+        !call.getResult(0).getType().isIndex() || call.getOperand(0) != ticket ||
+        call.getOperand(1) != fn.getArgument(1) || call.getOperand(2) != fn.getArgument(base) ||
+        call.getOperand(3) != fn.getArgument(base + 1))
+      return fn.emitError("broken private stage dependency");
+    ++it;
+    auto group = "layer" + std::to_string(base / 2 - 1);
+    auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(call, call.getCalleeAttr());
+    if (!decl || !decl.isExternal() || !decl->hasAttr("rsi.native") ||
+        call.getCallee() != "write_" + group || tag(call, "rsi.site") != group ||
+        tag(call, "rsi.effect") != "write.private")
+      return call.emitOpError("invalid private stage import");
+    bool kv = tag(decl, "rsi.contract") == "state.append@1";
+    if ((!kv && tag(decl, "rsi.contract") != "state.replace@1") ||
+        tag(decl, "rsi.impl") != (kv ? "host.append" : "host.replace"))
+      return call.emitOpError("wrong private update");
+    auto banks = call->getAttrOfType<DenseI64ArrayAttr>("rsi.banks");
+    auto results = call->getAttrOfType<DenseI64ArrayAttr>("rsi.results");
+    for (unsigned j = 0; j < 2; ++j) {
+      auto slot = fn.getArgAttrOfType<StringAttr>(base + j, "rsi.state");
+      StringRef role = kv ? (j ? ".v" : ".k") : (j ? ".recurrent" : ".conv");
+      int64_t bank = kv ? nextBank + (j ^ (order == "vk")) : -1;
+      auto t = dyn_cast<RankedTensorType>(fn.getArgument(base + j).getType());
+      bool fixed = !kv && j;
+      if (!slot || slot.getValue() != (group + role).str() || !t ||
+          t.getRank() != (fixed ? 4 : 3) || !t.isDynamicDim(0) ||
+          !llvm::all_of(t.getShape().drop_front(), [](int64_t d) { return d > 0; }) ||
+          (fixed ? !t.getElementType().isF32() : !t.getElementType().isBF16()) ||
+          (kv && t != fn.getArgument(base).getType()) ||
+          !banks || banks.size() != 2 || banks[j] != bank ||
+          !results || results.size() != 2 || results[j] != base + j - 1)
+        return call.emitOpError("wrong state result or bank");
+    }
+    nextBank += kv ? 2 : 0;
+    ticket = call.getResult(0);
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != ticket)
+    return fn.emitError("expected final private stage ticket");
+  return success();
 }
 
 // Check resource provenance independently from the family's Python importer.
@@ -1297,8 +1370,11 @@ static LogicalResult verifyFunction(func::FuncOp fn) {
     return failure();
   if (contract == "plan.step@1" && (failed(verifyEvents(fn)) || failed(verifyScratch(fn))))
     return failure();
-  if (contract == "state.pair@1" || contract == "qwen35.stage@1" || contract == "state.kv@1")
+  if (contract == "state.pair@1" || contract == "qwen35.stage@1" ||
+      contract == "state.kv@1" || contract == "state.packed@1")
     return verifyStage(fn, contract);
+  if (contract.starts_with("plan.stage@") || fn.getName() == "stage_private")
+    return verifyPrivateStage(fn);
   if (contract == "qwen35.linear_attention@1" && !fn.isExternal()) {
     // This expansion explicitly extracts one row in decode_project. The
     // original unexpanded import still permits multi-token prefill.

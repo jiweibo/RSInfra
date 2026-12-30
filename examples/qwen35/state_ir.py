@@ -16,8 +16,8 @@ import torch
 from packed_model import check_slots, require, slot_specs
 
 
-def stage_module(c):
-    """Emit the storage boundary for rsi-opt. The IREE wheel has no RSI dialect."""
+def stage_module(c, *, generic=False):
+    """Use generic ODS syntax for the Python binder. Preserve legacy checkpoint ABIs."""
     args, body, results, types = ["%segments: tensor<?xi32>"], [], [], []
     schema = model_ir.schema(c)
     for i in range(len(c.layer_types)):
@@ -34,14 +34,23 @@ def stage_module(c):
         require(mode == slots[1].mode, "inconsistent state pair")
         operands = ", ".join(["%segments", *names])
         signature = ", ".join(["tensor<?xi32>", *pair, view, lease])
-        body.append(
-            f'    %d{i} = rsi.stage_pair({operands}) #rsi.update<"{mode}"> as ({signature}) -> {delta}'
-        )
+        if generic:
+            body.append(
+                f'    %d{i} = "rsi.stage_pair"({operands}) {{update = #rsi.update<"{mode}">}}'
+                f" : ({signature}) -> {delta}"
+            )
+        else:
+            body.append(
+                f'    %d{i} = rsi.stage_pair({operands}) #rsi.update<"{mode}"> as ({signature}) -> {delta}'
+            )
         results.append(f"%d{i}")
         types.append(delta)
     result_types = ", ".join(types)
     contract = 'rsi.contract = "qwen35.stage@1"'
-    if c.kv_dtype == "f32":
+    if generic:
+        require(c.kv_dtype == "bf16", "packed stage requires BF16 KV")
+        contract = f'rsi.contract = "state.packed@1", rsi.layers = {len(types)} : i64'
+    elif c.kv_dtype == "f32":
         require(all(s.mode == "append" for s in schema), "expected KV-only projection")
         contract = (
             f'rsi.contract = "state.kv@1", rsi.layers = {len(types)} : i64, '
