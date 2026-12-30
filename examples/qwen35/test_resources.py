@@ -14,12 +14,14 @@ import resource_demo
 import resources
 import torch
 from chunk_schedule import Chunks
+from cross_attention import Block, CrossAttention
 from engine_ir import Engine, Work
 from framework import Registry
 from image_chunks import ChunkModel
 from input_demo import picture
 from iree.compiler import ir
 from lora import TARGET, AdapterStore, fixture
+from media import Grid
 from media_budget import Budget, Cost
 from packed_binding import ROUTED, SITE, generate
 from packed_model import PackedModel, verify_model
@@ -226,6 +228,40 @@ class Ownership(unittest.TestCase):
         self.assertTrue(torch.equal(page, db.pool[:, table[0].number, :3]))
         session.clear()
 
+    def test_replay_two_of_four_releases_the_rejected_pages(self):
+        session, _ = self.session()
+        control, _ = self.session()
+        db = session.store
+        saved = session.current("A")
+        initial = db.snapshot(saved.view)
+        free = db.free
+        first = saved.prediction
+        probe, _ = self.session()
+        second = probe.step([Work(probe.current("A").view, (first,))], [0])["A"].argmax().item()
+        accepted = (first, second)
+        # Recovery materializes only the accepted frontier readout.
+        reference = control.step([Work(control.current("A").view, accepted)], [1])["A"]
+        third = reference[-1].argmax().item()
+        draft = (*accepted, (third + 1) % self.model.c.vocab_size, 15)
+        for replay in (False, True):
+            trial = session.trial("A", draft, can_replay=replay)
+            self.assertEqual(trial.tick(), "replay" if replay else "rejected")
+            self.assertEqual(trial.accepted, 2)
+            self.assertIsNone(trial.next_input)
+            self.assertIs(session.current("A"), saved)
+            self.assertEqual(db.free, free)
+            self.assertFalse(db._writers or db._busy)
+            equal_slots(initial, db.snapshot(saved.view))
+        self.assertEqual(trial.tick(), "complete")
+        self.assertEqual(trial.next_input, third)
+        self.assertTrue(torch.equal(trial.scores, reference))
+        self.assertEqual(session.current("A").tokens, saved.tokens + accepted)
+        equal_slots(db.snapshot(db.view("A")), control.store.snapshot(control.store.view("A")))
+        actual = session.step([Work(db.view("A"), (third,))], [0])["A"]
+        expected = control.step([Work(control.store.view("A"), (third,))], [0])["A"]
+        self.assertTrue(torch.equal(actual, expected))
+        equal_slots(db.snapshot(db.view("A")), control.store.snapshot(control.store.view("A")))
+
     def test_one_shot_interval_and_capacity(self):
         session, _ = self.session(2)
         db = session.store
@@ -357,6 +393,25 @@ class Readers(unittest.TestCase):
         result = resource_demo.image()
         self.assertEqual((result["split"], result["window"], result["continued"]), (34, (32, 64), [71, 15]))
         self.assertEqual((result["encodes"], result["after_bytes"]), (1, 0))
+
+    def test_independent_memory_waits_for_last_borrower(self):
+        block = CrossAttention()
+        memory = torch.arange(256, dtype=torch.float32).view(64, 4)
+        a = block.open("A", [Block(Grid(16, 16, 2), memory, 2, 7)])
+        owner, source = block._lookup(a)
+        bank = block.features
+        with bank.read(owner, source, a.memory, rows=(48, 64)) as last:
+            block.step([(a, torch.ones(7, 2))], [6])
+            b = block.view("A")
+            self.assertEqual((b.length, b.memory.rows), (7, 64))
+            with self.assertRaisesRegex(ValueError, "busy feature"):
+                block.close(b)
+            self.assertIs(block.view("A"), b)
+            self.assertTrue(torch.equal(last, memory[48:]))
+        block.close(b)
+        self.assertFalse(bank._live or bank._readers)
+        with self.assertRaisesRegex(ValueError, "released"):
+            bank.check(owner, source, a.memory)
 
     def test_failed_fence_retains_source_and_copy(self):
         model = ChunkModel(*reduced())
