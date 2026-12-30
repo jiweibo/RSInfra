@@ -620,10 +620,48 @@ static LogicalResult verifyDistributed(func::FuncOp fn) {
   return success();
 }
 
+// RFC 0030. The role fixes the maximum authority. Numeric instances and live
+// owners stay with the issuer. Do not infer either from the spelling of an SSA id.
+static LogicalResult verifyAccess(func::FuncOp fn) {
+  auto abi = fn->getAttrOfType<DictionaryAttr>("rsi.resources");
+  struct Role { StringRef name, owner, generation, unit, borrow, access; };
+  const Role roles[] = {
+      {"weight", "model", "model", "byte", "shared", "read"},
+      {"adapter", "catalog", "version", "byte", "shared", "read"},
+      {"feature", "cache", "producer", "row", "shared", "read"},
+      {"state", "store", "epoch", "row", "shared", "read"},
+      {"private", "store", "allocation", "row", "exclusive", "write"},
+      {"workspace", "plan", "submission", "byte", "exclusive", "write"},
+  };
+  if (!abi || abi.size() != std::size(roles) || fn.getName() != "access" ||
+      tag(fn, "rsi.contract") != "resource.access@1" || !fn.getBody().hasOneBlock() ||
+      fn.getNumArguments() != 8 || fn.getNumResults() != 1 || !fn.getResultTypes()[0].isInteger(1))
+    return fn.emitError("invalid resource access ABI");
+  for (auto [i, type] : llvm::enumerate(fn.getArgumentTypes()))
+    if (i < 5 ? !type.isIndex() : !type.isInteger(1))
+      return fn.emitError("invalid resource access ABI");
+  for (const Role &role : roles) {
+    auto attrs = abi.getAs<DictionaryAttr>(role.name);
+    auto is = [&](StringRef key, StringRef value) {
+      auto attr = attrs.getAs<StringAttr>(key);
+      return attr && attr.getValue() == value;
+    };
+    if (!attrs || attrs.size() != 5 || !is("owner", role.owner) ||
+        !is("generation", role.generation) || !is("unit", role.unit) ||
+        !is("borrow", role.borrow) || !is("access", role.access))
+      return fn.emitError("invalid resource declaration for ") << role.name;
+  }
+  for (Operation &op : fn.front())
+    if (!isa<arith::ConstantOp, arith::CmpIOp, arith::AndIOp, arith::OrIOp,
+             arith::XOrIOp, func::ReturnOp>(op))
+      return op.emitError("unexpected resource guard effect");
+  return success();
+}
+
 // A helper can be called with different buffers at different sites. Propagate the
 // roots of its actual operands, including through subviews and returned aliases.
 // Dynamic offsets, distinct allocations and the live lease are checked at dispatch.
-static LogicalResult verifyStorage(func::FuncOp entry, bool gather) {
+static LogicalResult verifyStorage(func::FuncOp entry, bool gather, bool borrow = false) {
   auto vector = [](Type type, bool table) {
     auto t = dyn_cast<MemRefType>(type);
     return t && t.getRank() == 1 && t.isDynamicDim(0) && t.getLayout().isIdentity() &&
@@ -631,12 +669,29 @@ static LogicalResult verifyStorage(func::FuncOp entry, bool gather) {
            (table ? t.getElementType().isIndex() : t.getElementType().isBF16());
   };
   auto inputs = entry.getFunctionType().getInputs();
-  if (inputs.size() != 5 || entry.getNumResults() || !vector(inputs[0], true) ||
+  if (borrow) {
+    auto bytes = [&](unsigned i) {
+      auto t = dyn_cast<MemRefType>(inputs[i]);
+      return t && t.getRank() == 1 && t.isDynamicDim(0) && t.getLayout().isIdentity() &&
+             !t.getMemorySpace() && t.getElementType().isSignlessInteger(8);
+    };
+    auto arg = [&](unsigned i, StringRef key, StringRef value) {
+      auto attr = entry.getArgAttrOfType<StringAttr>(i, key);
+      return attr && attr.getValue() == value;
+    };
+    if (entry.getName() != "borrow" || inputs.size() != 4 || entry.getNumResults() ||
+        !entry.getBody().hasOneBlock() || !bytes(0) || !bytes(3) || !inputs[1].isIndex() ||
+        !inputs[2].isIndex() || !arg(0, "rsi.resource", "feature") ||
+        !arg(0, "rsi.effect", "read") || !arg(3, "rsi.effect", "write.fresh") ||
+        entry.getArgAttrDict(0).size() != 2 || !entry.getArgAttrDict(1).empty() ||
+        !entry.getArgAttrDict(2).empty() || entry.getArgAttrDict(3).size() != 1)
+      return entry.emitError("invalid resource borrow effects");
+  } else if (inputs.size() != 5 || entry.getNumResults() || !vector(inputs[0], true) ||
       !inputs[1].isIndex() || !inputs[2].isIndex() || !vector(inputs[3], false) ||
       !vector(inputs[4], false) || !entry.getBody().hasOneBlock())
     return entry.emitError("invalid storage effect ABI");
 
-  Value source = entry.getArgument(gather ? 3 : 4);
+  Value source = entry.getArgument(borrow ? 0 : gather ? 3 : 4);
   Value destination = entry.getArgument(gather ? 4 : 3);
   llvm::SmallPtrSet<Operation *, 8> active;
   unsigned copies = 0;
@@ -672,11 +727,20 @@ static LogicalResult verifyStorage(func::FuncOp entry, bool gather) {
           return view.emitOpError("unsupported storage effect subview");
         roots[view.getResult()] = base;
       } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
-        if (roots.lookup(load.getMemRef()) != entry.getArgument(0))
+        if (borrow || roots.lookup(load.getMemRef()) != entry.getArgument(0))
           return load.emitOpError("storage effect permits only table loads");
       } else if (auto copy = dyn_cast<memref::CopyOp>(op)) {
-        if (++copies != 1 || roots.lookup(copy.getSource()) != source ||
-            roots.lookup(copy.getTarget()) != destination)
+        SmallVector<MemoryEffects::EffectInstance> effects;
+        cast<MemoryEffectOpInterface>(&op).getEffects(effects);
+        auto access = [&](MemoryEffects::Effect *effect, Value expected) {
+          return llvm::any_of(effects, [&](const auto &item) {
+            return item.getEffect() == effect && item.getValue() &&
+                   roots.lookup(item.getValue()) == expected;
+          });
+        };
+        if (++copies != 1 || effects.size() != 2 ||
+            !access(MemoryEffects::Read::get(), source) ||
+            !access(MemoryEffects::Write::get(), destination))
           return copy.emitOpError("illegal storage effect: wrong direction, alias or extra copy");
       } else if (!isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
                       arith::DivUIOp, arith::RemUIOp, arith::CeilDivUIOp,
@@ -951,6 +1015,13 @@ static LogicalResult verifyMediaRound(func::FuncOp fn) {
 
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
+  if (contract == "resource.access@1" || fn->hasAttr("rsi.resources"))
+    return verifyAccess(fn);
+  if (contract == "resource.borrow@1" || fn.getName() == "borrow") {
+    if (contract != "resource.borrow@1")
+      return fn.emitError("unknown resource borrow version");
+    return verifyStorage(fn, false, true);
+  }
   if (contract == "engine.media_round@1" && failed(verifyMediaRound(fn)))
     return failure();
   if (fn->hasAttr("rsi.contract") && contract.empty())

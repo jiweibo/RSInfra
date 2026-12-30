@@ -5,7 +5,7 @@ import operator
 from pathlib import Path
 
 from iree.compiler import ir
-from packed_model import require
+from model_input import require
 
 MLIR = Path(__file__).resolve().parents[1] / "mlir"
 LIMIT = 2**63 - 1
@@ -126,9 +126,21 @@ def bind(module, name, *, page_rows=None):
     contract = entry.attributes["rsi.contract"].value
     # The transfer ABI assigns slots 3 and 4 to the bank and caller's row.
     direction = {"storage.gather@1": (3, 4), "storage.scatter@1": (4, 3)}.get(contract)
+    borrow = contract == "resource.borrow@1"
+    if borrow:
+        roles = ({"rsi.resource": "feature", "rsi.effect": "read"}, {}, {}, {"rsi.effect": "write.fresh"})
+        require(
+            "arg_attrs" in entry.attributes
+            and all(
+                attrs == ir.DictAttr.get({k: ir.StringAttr.get(v) for k, v in spec.items()})
+                for attrs, spec in zip(entry.arg_attrs, roles, strict=True)
+            ),
+            "invalid resource borrow effects",
+        )
+        direction = (0, 3)
     types = tuple(str(v.type) for v in entry.arguments)
     for ty in (*types, *map(str, entry.type.results)):
-        if not direction or ty not in ("memref<?xindex>", "memref<?xbf16>"):
+        if not direction or ty not in ("memref<?xindex>", "memref<?xbf16>", "memref<?xi8>"):
             scalar(ty)
     origins = list(range(len(types)))
     steps, copies = [], []
@@ -164,7 +176,10 @@ def bind(module, name, *, page_rows=None):
             else:
                 ty = scalar(str(op.result.type))
                 if code == "memref.load":
-                    require(direction and origins[args[0]] == 0, "illegal storage effect: non-table load")
+                    require(
+                        direction and not borrow and origins[args[0]] == 0,
+                        "illegal storage effect: non-table load",
+                    )
                     action = operator.getitem
                 else:
                     action = primitive(op, code, ty)
@@ -184,7 +199,23 @@ def bind(module, name, *, page_rows=None):
         for action, indices, ty in steps:
             result = action(*[registers[i] for i in indices])
             registers.append(result if ty is None else checked(result, ty))
-        if direction:
+        if borrow:
+            source, offset, size, output = values
+            src, dst = (registers[i] for i in copies[0])
+            require(
+                size > 0
+                and source.ndim == output.ndim == 1
+                and source.is_contiguous()
+                and output.is_contiguous()
+                and source.element_size() == output.element_size() == 1
+                and offset + size <= source.numel()
+                and src.numel() == output.numel() == size
+                and src.data_ptr() == source.data_ptr() + offset
+                and dst.data_ptr() == output.data_ptr(),
+                "illegal feature address or effect",
+            )
+            copy_row(src, dst)
+        elif direction:
             # Only table reads and pure calculations can accompany the copy. Defer the
             # sole effect until every address and arithmetic check has succeeded.
             table, pos, width, pool, row = values
