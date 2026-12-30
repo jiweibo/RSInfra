@@ -18,6 +18,7 @@ CONTRACTS = {
     "route": ("media.route@1", signature(9, "(index, index, i1)")),
     "visible": ("media.visible@1", signature(5, "i1")),
     "extent": ("media.extent@1", "(index, index, index, index, index, i1) -> (index, index, index, index)"),
+    "later": ("media.timestamp@1", signature(2, "i1")),
     "video": ("media.video_grid@1", signature(5, "(index, index, index)")),
     "audio": ("media.audio_valid@1", signature(3, "index")),
 }
@@ -119,7 +120,7 @@ class Layout(Rules):
                     type(times) is tuple
                     and times
                     and all(type(t) is int and 0 <= t <= LIMIT for t in times)
-                    and all(a < b for a, b in pairwise(times))
+                    and all(self.later(a, b) and a < b for a, b in pairwise(times))
                     and positive(data.temporal_patch),
                     "video timeline",
                 )
@@ -162,6 +163,13 @@ class Layout(Rules):
         _, count, _ = self.describe(item, execute=True)
         owner = owners.index(item.owner)
         require(
+            type(ordinal) is int
+            and positive(count)
+            and all(type(i) is int and 0 <= i <= LIMIT for i in (begin, end, local, source))
+            and source + count <= LIMIT,
+            "invalid mapping range",
+        )
+        require(
             type(segment) is int
             and 0 <= segment < len(owners)
             and item.owner == owners[segment]
@@ -169,11 +177,11 @@ class Layout(Rules):
             "media segment or order",
         )
         require(begin <= begin + local < begin + local + count <= end, "media interval outside segment")
-        rows = []
+        rows = [None] * count
         for j in range(count):
             src, dst, ok = self.route(segment, owner, item.ordinal, ordinal, begin, end, local, source, j)
             require(ok and src == source + j and dst == begin + local + j, "media row provenance")
-            rows.append(dst)
+            rows[src - source] = dst
         return Mapping(item.owner, ordinal, source, rows[0], count), tuple(rows)
 
     def allows(self, query_owner, media_owner, position, start, stop):
@@ -192,6 +200,7 @@ class Source:
     projector: str
     generation: int
     numeric: str
+    binding: str
     media: tuple[Media, ...]
 
 
@@ -227,7 +236,10 @@ class Features:
             "feature source",
         )
         require(
-            all(type(k) is str and k for k in (source.encoder, source.projector, source.numeric)),
+            all(
+                type(k) is str and k
+                for k in (source.encoder, source.projector, source.numeric, source.binding)
+            ),
             "feature producer",
         )
         rows = 0
@@ -252,7 +264,13 @@ class Features:
     def check(self, owner, source, token):
         require(type(token) is Feature and token in self._live, "unknown or released feature")
         expected, t, version, address = self._live[token]
-        require(owner is expected and token.source == source, "wrong feature owner, order or producer")
+        require(
+            owner is expected
+            and type(source) is Source
+            and positive(source.generation)
+            and token.source == source,
+            "wrong feature owner, order or producer",
+        )
         require(
             token.layout == "row-major"
             and token.width == self.width

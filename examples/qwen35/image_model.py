@@ -15,6 +15,7 @@ from engine_ir import FRAME, Engine, Work
 from executor import lower
 from hf_import import FILES, REVISION, WEIGHTS, load
 from iree.compiler import ir
+from media import Feature, Features, Grid, Layout, Media, Source, fingerprint
 from packed_model import (
     Frame,
     PackedModel,
@@ -51,13 +52,14 @@ class Picture:
     owner: str
     ordinal: int
     span: Span
-    patches: bytes
+    patches: bytes | None
 
 
 @dataclass(frozen=True)
 class Prompt:
     tokens: tuple
     images: tuple = ()
+    feature: Feature | None = None
 
 
 def preprocess(image):
@@ -119,6 +121,20 @@ class ImageView(View):
 @dataclass(frozen=True)
 class ImageWork(Work):
     images: tuple = ()
+    feature: Feature | None = None
+
+
+def describe(images):
+    return tuple(
+        Media(
+            pic.owner,
+            pic.ordinal,
+            pic.span.processor,
+            pic.span.content,
+            Grid(pic.span.grid[1], pic.span.grid[2], 2),
+        )
+        for pic in images
+    )
 
 
 def project(model, view, request):
@@ -145,6 +161,8 @@ def project(model, view, request):
     require(
         type(images) is tuple and (not view.length or not images), "images require a complete initial prompt"
     )
+    prepared = request.feature is not None
+    require(not prepared or images, "feature without media")
     axes, rows, spans = [], [], []
     first, pos = 0, old.next_position
 
@@ -178,13 +196,16 @@ def project(model, view, request):
         require(t == 1 and m == 2 and h % m == w % m == 0 and h * w <= 65536, "unsupported grid or merge")
         patches, n, advance = model.layout.geometry(h, w, m)
         require((patches, n, advance) == (h * w, h * w // (m * m), max(h, w) // m), "bad image geometry")
-        require(
-            type(s.content) is str
-            and type(item.patches) is bytes
-            and len(item.patches) == patches * model.encoder.v.width * 4
-            and sha(item.patches) == s.content,
-            "wrong patch content or count",
-        )
+        if prepared:
+            require(item.patches is None, "ambiguous precomputed media")
+        else:
+            require(
+                type(s.content) is str
+                and type(item.patches) is bytes
+                and len(item.patches) == patches * model.encoder.v.width * 4
+                and sha(item.patches) == s.content,
+                "wrong patch content or count",
+            )
         require(
             type(s.start) is int
             and type(s.end) is int
@@ -210,7 +231,17 @@ def project(model, view, request):
         first = s.end + 1
         spans.append(s)
     text(len(ids))
-    cursor = Cursor(model.binding, old.tokens + ids, old.cuts + (len(ids),), old.spans + tuple(spans), pos)
+    if prepared:
+        model.resources.check(view, model.source(images), request.feature)
+    extent = model.media.measure(len(ids) - len(rows), describe(images), c.hidden_size, 2, inject=True)
+    require(extent.language == len(ids) and old.next_position + extent.advance == pos, "wrong media extent")
+    cursor = Cursor(
+        model.binding,
+        old.tokens + ids,
+        old.cuts + (extent.language,),
+        old.spans + tuple(spans),
+        old.next_position + extent.advance,
+    )
     return cursor, tuple(axes), tuple(rows)
 
 
@@ -285,7 +316,7 @@ def segment_mlp(x, gate, up, down, segments):
 
 
 class ImageModel(PackedModel):
-    def __init__(self, c, weights, vision, params, *, generation=1, text=None):
+    def __init__(self, c, weights, vision, params, *, generation=1, text=None, media_text=None):
         super().__init__(c, weights, generation=generation)
         require(
             tuple(c.rope_parameters["mrope_section"]) == (11, 11, 10) and c.rotary_dim == 64,
@@ -330,14 +361,29 @@ class ImageModel(PackedModel):
             module.operation.verify()
             require(str(module) == self.text, "image entry contract or SSA wiring")
             self._execute = lower(module, "extend", self.adapters)
+        self.media = Layout(media_text)
+        self.resources = Features(self.device, torch.bfloat16, c.hidden_size, self.media)
+        self._producer = (
+            sha(self.encoder.text.encode()),
+            "qwen35.image.merge@1",
+            generation,
+            "bf16-eager-request-group@1",
+            self.binding,
+        )
         self._identity = self.identity()
         self._vision_identity = self.vision_identity()
         self._features = {}
         self.hits = 0
 
+    def source(self, images):
+        return Source(*self._producer, describe(images))
+
     def vision_identity(self):
         return (
             self.encoder.identity(),
+            self._producer,
+            self.media,
+            self.resources,
             self.binding,
             self.layout.digest,
             self._execute,
@@ -355,8 +401,11 @@ class ImageModel(PackedModel):
         spans = tuple(i.span for i in images)
         key = (self.binding, tuple((s.processor, s.grid, s.content) for s in spans))
         if key in self._features:
-            source, t, version = self._features[key]
-            require(source == key and t._version == version, "stale or misplaced feature")
+            source, t, version, content = self._features[key]
+            require(
+                source == key and t._version == version and fingerprint(t) == content,
+                "stale or misplaced feature",
+            )
             self.hits += 1
             return t
         pixels = torch.frombuffer(bytearray(b"".join(i.patches for i in images)), dtype=torch.float32).view(
@@ -375,13 +424,19 @@ class ImageModel(PackedModel):
             value = raw.clone()
         if len(self._features) == 4:
             self._features.pop(next(iter(self._features)))
-        self._features[key] = (key, value, value._version)
+        self._features[key] = (key, value, value._version, fingerprint(value))
         return value
 
     def extra_inputs(self, frame):
         require(type(frame) is ImageFrame, "missing image metadata")
         frame.check(self)
-        parts = [self._feature(item.images) for item in frame.items if item.images]
+        parts = []
+        for item in frame.items:
+            if item.feature is not None:
+                with self.resources.read(item.view, self.source(item.images), item.feature) as values:
+                    parts.append(values)
+            elif item.images:
+                parts.append(self._feature(item.images))
         features = torch.cat(parts) if parts else self.weights[0].new_empty((0, self.c.hidden_size))
         return (
             torch.tensor(frame.axes, device=self.device, dtype=torch.long).T.contiguous(),
@@ -471,12 +526,21 @@ class ImageEngine(Engine):
         base = Frame.pack([i.tokens for i in items], [i.view.length for i in items], rows)
         base.validate_layout(self.model.c)
         cursors, axes, targets = [], [], []
-        for item, start in zip(items, base.segments[:-1], strict=True):
+        owners = tuple(i.view.seq for i in items)
+        routes = []
+        for segment, (item, (start, end)) in enumerate(zip(items, pairwise(base.segments), strict=True)):
             self.store._check_view(item.view)
             cursor, coords, indices = project(self.model, item.view, item)
             cursors.append(cursor)
             axes.extend(coords)
-            targets.extend(start + i for i in indices)
+            previous = len(targets)
+            for ordinal, (image, media) in enumerate(zip(item.images, describe(item.images), strict=True)):
+                route, rows = self.model.media.destinations(
+                    owners, segment, media, ordinal, start, end, image.span.start, len(targets)
+                )
+                routes.append(route)
+                targets.extend(rows)
+            require(targets[previous:] == [start + i for i in indices], "unexpected packed image map")
         frame = ImageFrame(
             base.tokens,
             base.positions,
@@ -489,11 +553,27 @@ class ImageEngine(Engine):
             tuple(cursors),
         )
         frame.validate(self.model.c)
+        self.routes = tuple(routes)
         self._record["frame"] = {**vars(base), "axes": frame.axes, "image_rows": frame.rows}
         return frame
+
+    @torch.inference_mode()
+    def precompute(self, view, request):
+        """Bind a validated projection to this exact view. The returned input contains no patch bytes."""
+        self.store._check_view(view)
+        require(
+            self._scope is None and request.feature is None and request.images, "expected raw image group"
+        )
+        frozen = Prompt(tuple(request.tokens), tuple(request.images))
+        project(self.model, view, frozen)
+        source = self.model.source(frozen.images)
+        token = self.model.resources._publish(view, source, self.model._feature(frozen.images))
+        return Prompt(frozen.tokens, tuple(replace(pic, patches=None) for pic in frozen.images), token)
 
     def step(self, work, readouts, *, decide=None):
         # Freeze both the work list and its nested inputs before any callback or lookup.
         require(self.store is self._store and self.store.model is self.model, "foreign image store")
-        items = tuple(ImageWork(v, tuple(p.tokens), images=tuple(p.images)) for v, p in work)
+        items = tuple(
+            ImageWork(v, tuple(p.tokens), images=tuple(p.images), feature=p.feature) for v, p in work
+        )
         return super().step(items, tuple(readouts), decide=decide)

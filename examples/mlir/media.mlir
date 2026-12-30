@@ -49,6 +49,11 @@ module {
   }
 
   // Descriptive schemas only. Neither contract selects a runnable encoder.
+  func.func @later(%previous_us: index, %next_us: index)
+      -> i1 attributes {rsi.contract = "media.timestamp@1"} {
+    %ordered = arith.cmpi ugt, %next_us, %previous_us : index
+    return %ordered : i1
+  }
   func.func @video(%frames: index, %temporal_patch: index, %h: index, %w: index,
                    %merge: index) -> (index, index, index) attributes {rsi.contract = "media.video_grid@1"} {
     %groups = arith.ceildivui %frames, %temporal_patch : index
