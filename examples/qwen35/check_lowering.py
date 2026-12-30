@@ -97,6 +97,23 @@ def check_model(files, index):
         require(list(stage) == list(index["stage_private"]), "missing private stage")
         private = ir.Module.parse(files["03-private"])
         write = ir.SymbolTable(private.operation)["stage_private"]
+        require(
+            write.attributes["rsi.contract"].value == "plan.stage@1"
+            and write.attributes["rsi.bank_order"].value == index["layout"][1],
+            "wrong private stage contract or layout",
+        )
+        *copies, done = write.entry_block.operations
+        ticket, segments, *updates = write.arguments
+        for i, op in enumerate(copies):
+            require(
+                op.operation.name == "func.call"
+                and op.attributes["rsi.site"].value == f"layer{i}"
+                and op.attributes["rsi.effect"].value == "write.private"
+                and list(op.operands) == [ticket, segments, *updates[2 * i : 2 * i + 2]],
+                "wrong private stage operands or ticket",
+            )
+            ticket = op.result
+        require(list(done.operands) == [ticket], "wrong final staging ticket")
         ctx.allow_unregistered_dialects = True
         state = ir.Module.parse(files["00-state"])
         state.operation.verify()
@@ -134,7 +151,9 @@ def check_model(files, index):
                     == slot
                     and pair.operands[1 + (k - 1) % 2].type == value.type
                     and write.arguments[k + 1].type == value.type
-                    and record["impl"] == "host." + source["rsi.update"].value
+                    and record["contract"] == "state." + mode + "@1"
+                    and source["rsi.update"].value == mode
+                    and record["impl"] == "host." + mode
                     and bank == (banks.index(k - 1) if k - 1 in banks else -1),
                     "wrong slot mapping",
                 )
@@ -242,6 +261,13 @@ def check(root):
     require(index["schema"] == "lowering@1" and rows, "unsupported or empty archive")
     names = STAGES + (("06-graph",) if "submit" in index else ())
     files = {n: (root / (n + ".mlir")).read_text() for n in names}
+    return verify(index, rows, files, files["01-layout"])
+
+
+def verify(index, rows, files, layout):
+    """Check a single snapshot. A read-only viewer supplies the local storage template."""
+    require(index["schema"] == "lowering@1", "unsupported archive")
+    require(layout == files["01-layout"], "unrecognized storage template")
     require(
         index["stages"] == [{"file": n + ".mlir", "sha256": sha(t)} for n, t in files.items()],
         "stage digest or order mismatch",
@@ -260,7 +286,7 @@ def check(root):
                 input=text,
                 check=True,
             )
-    storage = Rules("", STORAGE, text=files["01-layout"], transform=lower_storage)
+    storage = Rules("", STORAGE, text=layout, transform=lower_storage)
     require(
         storage.lowered == files["02-storage"]
         and storage.pipeline == index["passes"]
