@@ -2,6 +2,8 @@
 
 静态图文输入沿用下文的固定快照。另取同一版本的 `preprocessor_config.json`，按 [RFC 0025 的 CPU 和单卡命令](../../docs/image-language.md#6-可复制的命令) 构图、执行和检查。原有文本 `@1`、`@2` 入口继续用于下面的验证。
 
+[RFC 0026](../../docs/media-fusion.md) 提供预计算图片组与按请求读取视觉记忆的独立例子。原图文验证可以加 `--media` 和一个新的输出目录，详见[复现命令](../../docs/media-fusion.md#固定权重与独立参考)。
+
 ## 计划驱动的分段 CUDA Graph
 
 [设备计划与验收口径](../../docs/cuda-plan.md) 使用下文固定的 `MODEL`。CPU 独立执行捕获用的静态算子并对照 eager。单卡命令要求真实捕获和完整的七段提交，另用 Nsight Systems 验证两个步骤的设备记录。加 `--hf` 可在计时结束后用另一份 Transformers 模型验算，需预留额外显存。使用新目录，把计时与采集分开。
