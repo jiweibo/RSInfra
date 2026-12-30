@@ -16,6 +16,7 @@ from types import MappingProxyType
 import model_input as inputs
 import model_ir
 import native
+import resources
 import torch
 from executor import lower
 from hf_import import REVISION, load, specs
@@ -280,11 +281,28 @@ class PackedEntry:
             self.score_type,
             self.c,
             self.schema,
-            tuple((id(w), w.data_ptr(), None if w.is_inference() else w._version) for w in self.weights),
+            tuple(
+                (
+                    id(w),
+                    w.data_ptr(),
+                    w.dtype,
+                    w.device,
+                    w.shape,
+                    w.stride(),
+                    None if w.is_inference() else w._version,
+                )
+                for w in self.weights
+            ),
         )
+
+    def _bind_weights(self):
+        self._identity = self.identity()
+        self._weight_binding = self.generation, sum(w.nbytes for w in self.weights)
 
     def check_identity(self):
         require(self.identity() == self._identity, "stale model or weight generation")
+        issued, size = self._weight_binding
+        resources.permit("weight", issued, self.generation, 0, size, size)
 
     def extra_inputs(self, frame):
         require(type(frame) is Frame, "input capability mismatch")
@@ -323,6 +341,7 @@ class PackedEntry:
             "bad scores",
         )
         check_slots(self.c, self.device, pending, batch, len(frame.tokens))
+        resources.fresh((scores, *pending), (*operands, *self.weights, *states, *parameters))
         return scores, tuple(pending)
 
 
@@ -351,7 +370,7 @@ class PackedModel(PackedEntry):
             )
         self.weights = tuple(weights[k] for k in expected)
         self.entry = model_ir.entry(c, lora=lora)
-        self._identity = self.identity()
+        self._bind_weights()
         self.text = model_ir.program(c, packed=True, lora=lora)
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {

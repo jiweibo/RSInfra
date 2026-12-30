@@ -101,6 +101,9 @@ class Entry:
 
     def verify(self, fn):
         """Check the actual boundary and return stable use sites, never live MLIR handles."""
+        from resources import model_reads
+
+        model_reads(self)
         fields = self.inputs + self.resources
         require(
             fn.name.value == self.symbol

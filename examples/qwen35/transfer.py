@@ -361,7 +361,7 @@ class Receiver:
 
     def _restore(self, values, length, checksum):
         db = self.db
-        pages = db._alloc(db.cost(0, length))
+        pages = db._alloc(db.cost(0, length), interval=(0, length))
         local = image = None
         try:
             local = tuple(t.to(device=db.model.device, copy=True) for t in values)

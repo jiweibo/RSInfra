@@ -286,7 +286,7 @@ class NeoX(PackedEntry):
             require(str(module) == self.text, "unexpected NeoX import or SSA wiring")
             self.uses = self.entry.verify(ir.SymbolTable(module.operation)["extend"])
             self._execute = lower(module, "extend", adapters)
-        self._identity = self.identity()
+        self._bind_weights()
         self.calls = 0
 
 

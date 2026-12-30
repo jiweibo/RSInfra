@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 import model_ir
+import resources
 import torch
 from hf_import import specs
 from packed_model import require
@@ -129,9 +130,13 @@ class AdapterStore(PagedStore):
             content.update(self._base.detach().view(torch.uint8).cpu().numpy().tobytes())
             content.update(merged.view(torch.uint8).cpu().numpy().tobytes())
         handle = Adapter(name, version, target, rank, scale, content.hexdigest())
-        self._table[handle] = (merged, merged._version)
+        self._table[handle] = (merged, merged._version, merged.data_ptr(), version)
         self._versions[name] = version
         return handle
+
+    def _protected(self):
+        yield from super()._protected()
+        yield from (entry[0] for entry in self._table.values())
 
     def resolve(self, handle):
         """Return a diagnostic copy. No mutable table entry escapes through this method."""
@@ -142,8 +147,10 @@ class AdapterStore(PagedStore):
         if handle is None:
             return self._base
         require(type(handle) is Adapter and handle in self._table, "stale or foreign adapter")
-        weight, version = self._table[handle]
-        require(weight._version == version, "effective weight changed")
+        weight, version, address, issued = self._table[handle]
+        # A still-pinned revision can outlive the newest version of the same name.
+        resources.permit("adapter", handle.version, issued, 0, weight.nbytes, self._base.nbytes)
+        require(weight._version == version and weight.data_ptr() == address, "effective weight changed")
         return weight
 
     def release(self, handle):
@@ -195,6 +202,7 @@ class AdapterStore(PagedStore):
         live = tuple(self.adapter(view) for view in views)
         expected = tuple(handle for handle in self._table if handle in live)
         require(len(table) == len(expected), "adapter table cardinality")
+        resources.fresh((table,), (self._base, *(self._weight(h) for h in expected)), "adapter table alias")
         for view, idx in zip(views, indices.tolist(), strict=True):
             owner = self.adapter(view)
             require(
