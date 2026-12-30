@@ -209,9 +209,15 @@ class ChunkModel(ImageModel):
 
 
 class ChunkStore(Store):
-    def __init__(self, model):
+    def __init__(self, model, groups):
         super().__init__(model)
-        self.saved = {}
+        self._groups = groups
+        self._saved = {}
+
+    def _check_progress(self, cursor):
+        require(cursor.binding == self.model.binding, "stale prefix")
+        if cursor.feature is not None:
+            self._groups.check(cursor.pending.source, cursor.feature)
 
     def open(self, seq, *, checkpoint=None):
         self.model.check_identity()
@@ -221,10 +227,10 @@ class ChunkStore(Store):
         view = ImageView(seq, cursor=Progress(self.model.binding))
         values = self._empty
         if checkpoint is not None:
-            require(checkpoint in self.saved, "unknown prefix")
-            source, values = self.saved[checkpoint]
+            require(checkpoint in self._saved, "unknown prefix")
+            source, values = self._saved[checkpoint]
             check_slots(self.model.c, self.model.device, values, 1, source.length)
-            require(source.cursor.binding == self.model.binding, "stale prefix")
+            self._check_progress(source.cursor)
             view = replace(view, length=source.length, cursor=source.cursor)
         self._current[seq] = (view, values)
         return view
@@ -232,13 +238,14 @@ class ChunkStore(Store):
     def save(self, view):
         values = self._values(view)
         require(view.length and not self._busy, "empty or in-flight prefix")
+        self._check_progress(view.cursor)
         ticket = object()
-        self.saved[ticket] = (view, values)
+        self._saved[ticket] = (view, values)
         return ticket
 
     def forget(self, checkpoint):
-        require(not self._busy and checkpoint in self.saved, "unknown or busy prefix")
-        del self.saved[checkpoint]
+        require(not self._busy and checkpoint in self._saved, "unknown or busy prefix")
+        del self._saved[checkpoint]
 
     def close(self, view):
         self._check_view(view)
@@ -247,7 +254,7 @@ class ChunkStore(Store):
         del self._current[view.seq]
 
     def live(self):
-        return (*self._current.values(), *self.saved.values())
+        return (*self._current.values(), *self._saved.values())
 
     def acquire(self, views, frame):
         active = self.model._active
@@ -268,7 +275,7 @@ class ChunkEngine(Engine):
         require(type(model) is ChunkModel, "chunk binding required")
         self.budget, self.groups = budget, Groups(model)
         self.frame = None
-        super().__init__(model, store=ChunkStore(model))
+        super().__init__(model, store=ChunkStore(model, self.groups))
 
     def _pack(self, work, rows):
         items = self._objects[work]
