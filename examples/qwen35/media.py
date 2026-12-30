@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import pairwise
 
+import resources
 import torch
 from packed_model import require
 from rules import LIMIT, Rules
@@ -225,7 +226,9 @@ class Features:
         require(positive(width) and dtype in (torch.bfloat16, torch.float32), "feature format")
         self.device, self.dtype, self.width, self.layout = torch.device(device), dtype, width, layout
         self._live = {}
-        self._busy = set()
+        self._readers = {}
+        self._quarantine = {}
+        self.on_release = None
 
     def _publish(self, owner, source, value):
         require(
@@ -263,6 +266,9 @@ class Features:
 
     def check(self, owner, source, token):
         require(type(token) is Feature and token in self._live, "unknown or released feature")
+        require(
+            all(t is not token for t, _, _ in self._quarantine.values()), "unconfirmed feature completion"
+        )
         expected, t, version, address = self._live[token]
         require(
             owner is expected
@@ -286,19 +292,45 @@ class Features:
             "stale or corrupted feature",
         )
 
+    @staticmethod
+    def _complete(stream):
+        if stream is not None:
+            event = stream.record_event()
+            event.synchronize()
+            require(event.query(), "unconfirmed feature event")
+
     @contextmanager
-    def read(self, owner, source, token):
+    def read(self, owner, source, token, *, rows=None):
         self.check(owner, source, token)
-        require(token not in self._busy, "feature already borrowed")
-        self._busy.add(token)
+        first, last = (0, token.rows) if rows is None else rows
+        value = self._live[token][1]
+        resources.permit("feature", source.generation, token.source.generation, first, last, len(value))
+        require(first < last, "empty feature borrow")
+        stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
+        ticket = object()
+        dst = value.new_empty((last - first, self.width))
+        self._readers[ticket] = token
         try:
-            yield self._live[token][1].clone()
+            width = self.width * value.element_size()
+            resources.policy().borrow(
+                value.view(torch.uint8).view(-1), first * width, dst.nbytes, dst.view(torch.uint8).view(-1)
+            )
+            yield dst
         finally:
-            self._busy.remove(token)
+            # Failure can occur after enqueue, before an event was recorded. A cancellation
+            # revokes the writer, never this reader. A failed fence retains both allocations.
+            try:
+                self._complete(stream)
+            except BaseException:
+                self._quarantine[ticket] = (token, stream, dst)
+                raise
+            del self._readers[ticket]
 
     def release(self, token):
         require(
-            type(token) is Feature and token in self._live and token not in self._busy,
+            type(token) is Feature and token in self._live and token not in self._readers.values(),
             "unknown or busy feature",
         )
+        if self.on_release is not None:
+            self.on_release(token)
         del self._live[token]

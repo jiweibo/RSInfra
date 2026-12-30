@@ -6,6 +6,7 @@
 
 | 文件 | 角色 |
 |---|---|
+| [resources.mlir](resources.mlir) | [RFC 0030](../../docs/resource-effects.md) 的代次、范围和权限判定，以及经由函数调用和子视图读取特征的程序。可用 `mlir-opt --inline --canonicalize --cse` 变换后重新验证。 |
 | [model-input.mlir](model-input.mlir) | [RFC 0029](../../docs/model-input.md) 的语言与查询段位置规则。用 [input_demo.py](../qwen35/input_demo.py) 导出五个入口、绑定副本和实际消费者。 |
 | [decoder-layer.mlir](decoder-layer.mlir) | 一个 Qwen2 风格单层的结构样例。`mlp.gate_mul` 调用 `@silu_mul`；其他私有声明未实现。 |
 | [silu-mul.mlir](silu-mul.mlir) | 独立的实现，处理 `bf16[P,37888] → bf16[P,18944]`，输入按 `[gate \| up]` 排列。 |

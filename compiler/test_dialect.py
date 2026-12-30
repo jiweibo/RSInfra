@@ -42,6 +42,29 @@ if __name__ == "__main__":
         ("return %result", "return %done", "expected retired media receipt"),
     ]:
         run(media.replace(old, new), why)
+    resources = (FIXTURES / "resources.mlir").read_text()
+    run(run(resources))
+    for old, new, reason in [
+        ('"resource.access@1"', '"resource.access@2"', "invalid resource access ABI"),
+        ('access = "read"', 'access = "write"', "invalid resource declaration for weight"),
+        ('generation = "version"', 'generation = "model"', "invalid resource declaration for adapter"),
+        ('unit = "row"', 'unit = "byte"', "invalid resource declaration for feature"),
+        ('owner = "store"', 'owner = "plan"', "invalid resource declaration for state"),
+        ('borrow = "exclusive"', 'borrow = "shared"', "invalid resource declaration for private"),
+        ('generation = "submission"', 'generation = "epoch"', "invalid resource declaration for workspace"),
+        ("return %ok", "return %yes", "incomplete resource guard"),
+        ("%issued, %current", "%issued, %issued", "incomplete resource guard"),
+        ("%last, %extent", "%first, %extent", "incomplete resource guard"),
+        ("%read, %exclusive", "%read, %writable", "incomplete resource guard"),
+        ('rsi.effect = "read"', 'rsi.effect = "write"', "invalid resource borrow effects"),
+        ('rsi.effect = "write.fresh"', 'rsi.effect = "write"', "invalid resource borrow effects"),
+        ("@extract(%out, %source,", "@extract(%source, %out,", "illegal storage effect"),
+        ("@extract(%out, %source,", "@extract(%source, %source,", "illegal storage effect"),
+        ("@window(%base, %at,", "@window(%out, %at,", "illegal storage effect"),
+    ]:
+        if old not in resources:
+            raise AssertionError(old)
+        run(resources.replace(old, new, 1), reason)
     storage = (FIXTURES / "storage.mlir").read_text()
     run(run(storage))
     copy = next(line for line in storage.splitlines() if "memref.copy %src, %row" in line)
@@ -54,6 +77,9 @@ if __name__ == "__main__":
     run(storage.replace(copy, extra.replace("@scatter", "@gather")), "recursive storage effect")
     plan = (FIXTURES / "plan.mlir").read_text()
     run(run(plan))
+    run(plan.replace("offset = 8192", "offset = 0"), "overlapping live workspace regions")
+    run(plan.replace("end = 3", "end = 2"), "premature workspace release")
+    run(plan.replace("8192 : i64", "8192 : i32", 1), "invalid workspace interval")
     run(plan.replace("@event(%e)", "@event(%d)"), "broken event dependency")
     run(plan.replace("wait.stream", "read.view"), "broken event dependency at complete")
     run(plan.replace("return %f", "return %start"), "broken event dependency")

@@ -2,6 +2,8 @@
 
 静态图文输入沿用下文的固定快照。另取同一版本的 `preprocessor_config.json`，按 [RFC 0025 的 CPU 和单卡命令](../../docs/image-language.md#6-可复制的命令) 构图、执行和检查。原有文本 `@1`、`@2` 入口继续用于下面的验证。
 
+[RFC 0030](../../docs/resource-effects.md) 说明资源读写、借用与完成。运行 `uv run --no-project --python 3.12 examples/qwen35/resource_demo.py --output build/resource-demo` 可在新目录导出绑定前后的 MLIR 和一次 CPU 执行记录。[专项测试](test_resources.py)覆盖间接写入、视图别名、旧代次、分支、拒绝、恢复和工作区复用。
+
 [RFC 0029](../../docs/model-input.md) 汇总模型入口、位置、读出和媒体的约束。[无权重 CPU 示例](input_demo.py)可导出文本、LoRA、视觉、独立记忆及绑定后的 MLIR，核对第 34 行分支与 `71/15` 续接。[专项测试](test_model_input.py)检查输入来源、换序和同型误接。
 
 [RFC 0028](../../docs/media-transfer.md) 用 [media_transfer_demo.py](media_transfer_demo.py) 演示缩小模型的分支、交接与独立视觉记忆恢复。[verify_media_transfer.py](verify_media_transfer.py) 用真实权重在两个进程之间转换布局并续跑，[verify_history.py](verify_history.py) 检查同一桶内冷、热请求的实际历史。[复现命令](../../docs/media-transfer.md#7-复现和检查顺序)包括设备验证和独立的图文 Nsight Systems 采集。

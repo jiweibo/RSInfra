@@ -10,6 +10,7 @@ from itertools import accumulate, pairwise
 from pathlib import Path
 
 import model_ir
+import resources
 import torch
 from packed_model import check_slots, require, slot_specs
 
@@ -94,6 +95,8 @@ class Store:
         self.model.check_identity()
         require(not self._poisoned, "device completion failed")
         require(self.is_current(view), "stale or foreign snapshot")
+        live = self.view(view.seq)
+        resources.permit("state", view.epoch, live.epoch, 0, view.length, live.length)
 
     def _values(self, view):
         self._check_view(view)
@@ -114,7 +117,7 @@ class Store:
         if self.model.device.type == "cuda":
             try:
                 torch.cuda.current_stream(self.model.device).synchronize()
-            except RuntimeError:
+            except BaseException:
                 self._poisoned = True
                 raise
 
@@ -135,6 +138,7 @@ class Batch:
         self._pending = None
         self._deltas = {}
         self._ready = False
+        self.workspace = None
 
     def __enter__(self):
         require(not self._active and not self._used, "consumed reservation")
@@ -144,11 +148,18 @@ class Batch:
             len(self._names) == len(self.views) and self._names.isdisjoint(self.store._busy),
             "duplicate or overlapping writer",
         )
-        self._bases = tuple(self.store._values(v) for v in self.views)
+        for view in self.views:
+            self.store._check_view(view)
         require(
             tuple(accumulate((v.length for v in self.views), initial=0)) == self.frame.past_splits,
             "frame does not match committed lengths",
         )
+        try:
+            self._bases = tuple(self.store._values(v) for v in self.views)
+        except BaseException:
+            # __exit__ will not run if a gather fails while entering the context.
+            self.store.synchronize()
+            raise
         self.store._busy.update(self._names)
         self._active = True
         return self
@@ -168,13 +179,21 @@ class Batch:
         self._active, self._used = False, True
         self.store._busy.difference_update(self._names)
 
+    def _join(self, phase, values):
+        # Only paged batches get scratch. A contiguous Store retains its output tensors.
+        if self.workspace is not None:
+            buffer = self.workspace(phase, values)
+            if buffer is not None:
+                return torch.cat(values, 0, out=buffer)
+        return torch.cat(values, 0)
+
     def extend(self, *, trace=None, execute=None):
         require(self._active and not self._used, "missing or consumed lease")
         for view in self.views:
             self.store._check_view(view)
         self._used = True
         # cat always creates private input storage, including for a single sequence.
-        self._inputs = tuple(torch.cat(values, 0) for values in zip(*self._bases, strict=True))
+        self._inputs = tuple(self._join("input", values) for values in zip(*self._bases, strict=True))
         self._parameters = ()
         options = {} if execute is None else {"execute": execute}
         if self.store.model.lora:
@@ -198,17 +217,29 @@ class Batch:
         self._pending = None
         model = self.store.model
         check_slots(model.c, model.device, pending, len(self.views), len(self.frame.tokens))
-        writes = storage_ids(pending)
-        reads = set(storage_ids(self._inputs + model.weights + self._parameters))
-        for base in self._bases:
-            reads.update(storage_ids(base))
-        require(len(set(writes)) == len(writes) and reads.isdisjoint(writes), "illegal state alias")
+        reads = (
+            self._inputs + model.weights + self._parameters + tuple(t for base in self._bases for t in base)
+        )
+        if hasattr(self.store, "pool"):
+            reads += (self.store.pool,)
+        resources.fresh(pending, reads)
         deltas = []
         for i, (view, (l, r)) in enumerate(zip(self.views, pairwise(self.frame.segments), strict=True)):
+            self.store._check_view(view)
+            resources.permit(
+                "private",
+                view.epoch,
+                self.store.view(view.seq).epoch,
+                view.length,
+                view.length + r - l,
+                model.c.max_position_embeddings,
+                write=True,
+                exclusive=view.seq in self.store._busy,
+            )
             values = []
             for j, (old, new) in enumerate(zip(self._bases[i], pending, strict=True)):
                 if model.schema[j].mode == "append":
-                    values.append(torch.cat((old, new[l:r]), dim=0))
+                    values.append(self._join("staging", (old, new[l:r])))
                 else:
                     values.append(new[i : i + 1].clone())
             end = view.length + r - l
@@ -217,17 +248,22 @@ class Batch:
         self._deltas = dict(deltas)
         return tuple(self._deltas)
 
-    def finish(self, view, delta, keep_until):
+    def validate(self, view, delta, keep_until):
         require(self._active and delta in self._deltas, "unknown or consumed delta")
         require(self._ready, "unconfirmed device completion")
-        owner, end, values = self._deltas[delta]
+        owner, end, _ = self._deltas[delta]
         require(owner is view, "cross-sequence delta")
-        del self._deltas[delta]
         if keep_until is None:
-            return None
+            return
         self.store._check_view(view)
         require(type(keep_until) is int and view.length < keep_until <= end, "outside lease")
         require(keep_until == end, "missing GDN checkpoint, discard and replay accepted inputs")
+
+    def finish(self, view, delta, keep_until):
+        self.validate(view, delta, keep_until)
+        _, end, values = self._deltas.pop(delta)
+        if keep_until is None:
+            return None
         updated = self.advance(view, end)
         self.store._current[view.seq] = (updated, values)
         return updated

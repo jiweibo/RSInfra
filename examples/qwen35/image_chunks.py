@@ -198,8 +198,8 @@ class ChunkModel(ImageModel):
             if a < b:
                 pool = engine.groups
                 pool.check(item.tape.source, item.feature)
-                with pool.values.read(pool.owner, item.tape.source, item.feature) as value:
-                    parts.append(value[a:b])
+                with pool.values.read(pool.owner, item.tape.source, item.feature, rows=(a, b)) as value:
+                    parts.append(value)
         return self.image_inputs(frame, parts)
 
 

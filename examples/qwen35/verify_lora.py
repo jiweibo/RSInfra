@@ -23,6 +23,7 @@ from packed_model import PackedModel, segment_rms
 from plan import Plan
 from prefix_spec import Session
 from reference import PROMPTS, load_reference
+from state_ir import Batch
 from verify import check
 from verify_engine import audit_entry, compare, compare_slots, difference, hf_slots
 
@@ -90,10 +91,17 @@ def run(path, device, output):
         hits = []
         functions = Counter()
         norms = []
+        workspace = []
 
         def monitor(frame, event, value):
             if event != "return" or not isinstance(value, torch.Tensor):
                 return
+            if (
+                frame.f_code is Batch._join.__code__
+                and value.numel()
+                and value.data_ptr() == plan._scratch.data_ptr()
+            ):
+                workspace.append((frame.f_locals["phase"], value.nbytes))
             if frame.f_code is segment_rms.__code__:
                 norms.append((frame.f_locals["x"], frame.f_locals["weight"], value))
             if frame.f_code is lora.project.__code__:
@@ -113,6 +121,9 @@ def run(path, device, output):
             scores = session.step(work, ends, decide=decide)
         finally:
             sys.setprofile(hook)
+        check(plan._inflight is None and not db._writers, "unreleased submission")
+        check(workspace and workspace[-1][0] == "staging", "missing workspace staging")
+        check(all(n <= 8192 for _, n in workspace), "oversized workspace tile")
         trace = engine.history[-1]
         audit_entry(trace, lengths, ends)
         check(functions == {"mlp": 23, "lora_mlp": 1}, "unexpected MLP fallback")
@@ -180,6 +191,7 @@ def run(path, device, output):
                 "name": label,
                 "actual": results,
                 "segment_norms": len(norms),
+                "workspace": workspace,
                 "flat_rms_control": control,
                 "functions": dict(functions),
                 "routing": db.bindings[-1],

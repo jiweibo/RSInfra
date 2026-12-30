@@ -292,6 +292,8 @@ def pipeline_step(plan, team, engine, work, *, decide=None, timeout=30):
         )
         operation = Layers(plan.layout, model, tokens, positions, args)
         result = plan.run(team, work.view, rows, operation, timeout=timeout)
+        # Drain both ranks first. A cancelled attempt cannot lend its outputs to staging.
+        require(engine.store.is_current(work.view), "stale decision")
         trace("pp.extend", (tokens,), result)
         return result
 

@@ -65,6 +65,7 @@ class Request:
     symbol: str
     rows: int
     target: str = CPU
+    effects: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -79,9 +80,10 @@ class Implementation:
     rows: frozenset[int] | None = None
     schedule: str | None = None
     entry: str | None = None
+    effects: tuple = ()
 
     def mismatch(self, req):
-        for field in ("contract", "site", "symbol", "target"):
+        for field in ("contract", "site", "symbol", "target", "effects"):
             if getattr(self, field) != getattr(req, field):
                 return f"{field} mismatch (requires {getattr(self, field)})"
         if self.rows is not None and req.rows not in self.rows:

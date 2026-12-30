@@ -371,7 +371,7 @@ class ImageModel(PackedModel):
             "bf16-eager-request-group@1",
             self.binding,
         )
-        self._identity = self.identity()
+        self._bind_weights()
         self._vision_identity = self.vision_identity()
         self._features = {}
         self.hits = 0

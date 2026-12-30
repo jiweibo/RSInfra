@@ -9,6 +9,7 @@ from pathlib import Path
 
 import model_input
 import model_ir
+import resources
 import torch
 from executor import lower
 from hf_import import REVISION, WEIGHTS
@@ -318,8 +319,10 @@ class Encoder:
         record = []
         self.history.append(record)
         self.calls += 1
-        return self.run(
+        features = self.run(
             *args,
             *self.weights,
             trace=lambda name, *_: record.append(name),
         )
+        resources.fresh((features,), (*args, *self.weights), "vision output alias")
+        return features

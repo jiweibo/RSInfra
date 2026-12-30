@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from functools import partial
 
+import resources
+import torch
 from engine_ir import Engine
 from framework import Registry, Request
 from iree.compiler import ir
@@ -23,10 +25,12 @@ EVENTS = (
 
 def verify_memory(regions):
     required = {"input": (0, 3), "hidden": (1, 4), "staging": (3, 5)}
-    live = []
+    live, slots = [], {}
     for record in regions:
         name, space = record["name"].value, record["space"].value
-        start, size, lo, hi = [record[key].value for key in ("offset", "bytes", "begin", "end")]
+        fields = [record[key] for key in ("offset", "bytes", "begin", "end")]
+        require(all(isinstance(v, ir.IntegerAttr) and str(v.type) == "i64" for v in fields), "scratch ABI")
+        start, size, lo, hi = [v.value for v in fields]
         require(
             space == "device"
             and name in required
@@ -42,8 +46,9 @@ def verify_memory(regions):
         for a, b, c, d in live:
             require(hi <= c or d <= lo or b <= start or start + size <= a, "live buffer overlap")
         live.append((start, start + size, lo, hi))
+        slots[name] = (start, size)
     require(not required, "missing scratch")
-    return max(end for _, end, _, _ in live)
+    return slots
 
 
 def bind_plan(text, model, registry: Registry | None = None):
@@ -132,7 +137,7 @@ class Plan:
 
     image_cursor = False
 
-    def __init__(self, engine, *, text=None, registry=None):
+    def __init__(self, engine, *, text=None, registry=None, workspace_bytes=None):
         if isinstance(engine, Engine):
             require((engine.model.contract == "qwen35.image_extend@1") == self.image_cursor,
                     "image plan unsupported")
@@ -161,9 +166,20 @@ class Plan:
                     dispatch.attributes["rsi.operator"] = ir.StringAttr.get("qwen35.packed.lora_mlp@1")
                     text = str(template)
         self.rules = Rules("plan.mlir", GUARD, text=text)
-        self.registry, self.binding, self.bridges, self.scratch_bytes, self.events = bind_plan(
+        self.registry, self.binding, self.bridges, slots, self.events = bind_plan(
             self.rules.text, self.model, registry
         )
+        self.scratch_bytes = max(offset + size for offset, size in slots.values())
+        require(
+            workspace_bytes is None
+            or type(workspace_bytes) is int
+            and self.scratch_bytes <= workspace_bytes <= LIMIT,
+            "insufficient workspace",
+        )
+        self._slots = slots
+        self._scratch = torch.empty(self.scratch_bytes, dtype=torch.uint8, device=self.model.device)
+        self._base = (self._scratch, self._scratch.data_ptr())
+        self._serial, self._inflight = 0, None
         entry = self.registry.items.get(self.binding[-1])
         require(entry is not None, "unavailable implementation")
         rows = min(entry.rows) if entry.rows else 1
@@ -173,9 +189,54 @@ class Plan:
         self.capture = None
         self.traces = []
 
+    def _reserve(self):
+        # The single Engine owner reserves the slab across the entire step. The stream ABI
+        # orders input consumption before staging, even with invoke and stage on different lanes.
+        require(
+            self._inflight is None and not self.store._poisoned, "unavailable workspace, busy or quarantined"
+        )
+        slab, address = self._base
+        require(
+            self._scratch is slab and slab.data_ptr() == address and slab.numel() == self.scratch_bytes,
+            "workspace allocation changed",
+        )
+        resources.fresh((slab,), self.store._protected(), "workspace alias")
+        self._serial += 1
+        self._inflight = serial = self._serial
+        used = set()
+
+        def workspace(name, tensors):
+            require(self._inflight == serial and not self.store._poisoned, "stale workspace submission")
+            require(
+                name in ("input", "staging") and not (name == "input" and "staging" in used),
+                "invalid workspace phase",
+            )
+            offset, capacity = self._slots[name]
+            size = sum(t.nbytes for t in tensors)
+            # This small plan only owns one tile per phase. Other results use ordinary fresh tensors.
+            if name in used or not size or size > capacity:
+                return None
+            resources.permit(
+                "workspace",
+                serial,
+                self._serial,
+                offset,
+                offset + size,
+                slab.numel(),
+                write=True,
+                exclusive=True,
+            )
+            used.add(name)
+            t = tensors[0]
+            out = slab.narrow(0, offset, size).view(t.dtype).view(-1, *t.shape[1:])
+            resources.fresh((out,), tensors, "workspace input alias")
+            return out
+
+        return workspace
+
     def _match(self, t):
         contract, site, symbol, target, impl = self.binding
-        request = Request(contract, site, symbol, t, target)
+        request = Request(contract, site, symbol, t, target, resources.effects(self.model, site))
         candidates = [
             x
             for x in self.registry.matching(request, [])
@@ -195,6 +256,7 @@ class Plan:
             self.model.device,
             self.model.generation,
             self.store.layout,
+            tuple(sorted(self._slots.items())),
             self.binding,
             self.bound,
             self.selected,
@@ -278,17 +340,22 @@ class Plan:
             self.validate()
             return result
 
+        workspace = self._reserve()
         try:
             output = self.engine.step(
                 work,
                 readouts,
                 decide=checked_decision,
                 _bound=partial(self.bound.execute, trace["returns"]),
+                _workspace=workspace,
             )
         except Exception:
             trace["events"].append("abort")
             raise
         finally:
+            # Engine exits only after its batch fence, stream drain or quarantine.
+            if not self.store._poisoned:
+                self._inflight = None
             trace["calls"] = self.model.calls - before
             if len(self.engine.history) > start:
                 actual = self.engine.history[start]

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from itertools import pairwise
 
+import resources
 import torch
 from packed_model import require
 from rules import LIMIT, Rules
@@ -56,6 +57,9 @@ class PagedStore(Store):
         self.pool = torch.empty(
             (len(self.kv), pages, self.page_rows, self.width), dtype=torch.bfloat16, device=model.device
         )
+        self._pool = (self.pool, self.pool.data_ptr())
+        self._writers = {}
+        self._pages = [None] * pages
         self.refs = [0] * pages
         self.generation = [0] * pages
         self.events = []
@@ -95,25 +99,35 @@ class PagedStore(Store):
         )
         return count
 
-    def _alloc(self, count):
+    def _alloc(self, count, *, interval=None):
         require(not self._poisoned and count <= self.free, "insufficient pages")
         pages = []
         for _ in range(count):
             n = self.refs.index(0)
             self.generation[n] += 1
             self.refs[n] = 1
-            pages.append(Page(n, self.generation[n]))
-        return tuple(pages)
+            self._pages[n] = Page(n, self.generation[n])
+            pages.append(self._pages[n])
+        issued = tuple(pages)
+        if interval is not None:
+            # The exact tuple, not a list of page numbers, carries a one-shot reservation.
+            self._writers[id(issued)] = (issued, interval)
+        return issued
 
     def _validate(self, page):
         n = page.number
         require(
-            0 <= n < len(self.refs) and self.refs[n] > 0 and page.generation == self.generation[n],
+            0 <= n < len(self.refs)
+            and self.refs[n] > 0
+            and self._pages[n] is page
+            and page.generation == self.generation[n],
             "stale physical page",
         )
         return n
 
     def _ref(self, table, delta):
+        if delta < 0:
+            self._writers.pop(id(table), None)
         for page in table:
             self.refs[self._validate(page)] += delta
 
@@ -193,15 +207,52 @@ class PagedStore(Store):
             self.on_invalidate(view, new)
         return new
 
+    def _protected(self):
+        yield self.pool
+        yield from self.model.weights
+        for _, image in self._current.values():
+            yield from (v for v in image.fixed if v is not None)
+        for image, _ in self._pins.values():
+            yield from (v for v in image.fixed if v is not None)
+
     def _transfer(self, table, start, end, values, *, private=None):
         self.validate_layout()
         require(0 <= start <= end <= len(table) * self.page_rows, "outside page table")
         ids = tuple(self._validate(p) for p in table)
         require(len(set(ids)) == len(ids), "aliased physical pages")
         write = private is not None
+        require(
+            not self._poisoned and self.pool is self._pool[0] and self.pool.data_ptr() == self._pool[1],
+            "unavailable or rebound pool",
+        )
         if write:
-            for page in table[start // self.page_rows : (end + self.page_rows - 1) // self.page_rows]:
-                require(page in private and self.refs[page.number] == 1, "no exclusive write lease")
+            grant = self._writers.get(id(private))
+            require(
+                grant is not None
+                and grant[0] is private
+                and grant[1] == (start, end)
+                and start % self.page_rows == 0
+                and table[start // self.page_rows :] == private
+                and len(table) == (end + self.page_rows - 1) // self.page_rows
+                and all(self.refs[p.number] == 1 for p in private),
+                "no exclusive write lease",
+            )
+            for i, page in enumerate(private):
+                rows = min(self.page_rows, end - start - i * self.page_rows)
+                resources.permit(
+                    "private",
+                    page.generation,
+                    self.generation[page.number],
+                    0,
+                    rows,
+                    self.page_rows,
+                    write=True,
+                    exclusive=True,
+                )
+            del self._writers[id(private)]
+        elif end > start:
+            # Gather destinations are fresh even when distinct storage objects wrap the same bytes.
+            resources.fresh((values[i] for i in self.kv), self._protected(), "illegal gather alias")
         for bank, index in enumerate(self.kv):
             pool = self.pool[bank].view(-1)
             for pos in range(start, end):
@@ -229,8 +280,11 @@ class PagedBatch(Batch):
         self.private = {}
         try:
             for view, (l, r) in zip(self.views, pairwise(self.frame.segments), strict=True):
-                self.private[view] = self.store._alloc(self.store.cost(view.length, r - l))
-        except Exception:
+                first = view.length - view.length % self.store.page_rows
+                self.private[view] = self.store._alloc(
+                    self.store.cost(view.length, r - l), interval=(first, view.length + r - l)
+                )
+        except BaseException:
             self.__exit__(None, None, None)
             raise
         return self
@@ -250,6 +304,22 @@ class PagedBatch(Batch):
             self._deltas[handle] = view, end, Image(table, fixed)
             st.events.append(("stage", view.seq, view.length, end, [p.number for p in private]))
         return handles
+
+    def validate(self, view, delta, keep_until):
+        super().validate(view, delta, keep_until)
+        if keep_until is not None:
+            st = self.store
+            previous = Store._values(st, view)
+            table = self._deltas[delta][2].table
+            private = self.private[view]
+            require(
+                table == previous.table[: view.length // st.page_rows] + private
+                and id(private) not in st._writers
+                and all(st.refs[st._validate(p)] == 1 for p in private),
+                "unconfirmed private pages",
+            )
+            for page in previous.table:
+                st._validate(page)
 
     def finish(self, view, delta, keep_until):
         st = self.store

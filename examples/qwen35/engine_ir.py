@@ -165,7 +165,9 @@ class Engine:
 
     def _acquire(self, work, frame):
         views = [item.view for item in self._objects[work]]
-        return self._put(self._scope.enter_context(self.store.acquire(views, frame)))
+        batch = self._scope.enter_context(self.store.acquire(views, frame))
+        batch.workspace = self._workspace
+        return self._put(batch)
 
     def _trace(self, site, inputs, result):
         value = result[0] if isinstance(result, tuple) else result
@@ -212,6 +214,8 @@ class Engine:
             if keep is not None:
                 require(self.store.view(view.seq) is view, "stale decision")
         self.store.synchronize()
+        for (view, keep, _), delta in zip(choices, deltas, strict=True):
+            batch.validate(view, delta, keep)
         outputs = {}
         for (view, keep, selected), delta in zip(choices, deltas, strict=True):
             updated = batch.finish(view, delta, keep)
@@ -221,7 +225,7 @@ class Engine:
         return self._put(outputs)
 
     @torch.inference_mode()
-    def step(self, work, readouts, *, decide=None, _bound=None):
+    def step(self, work, readouts, *, decide=None, _bound=None, _workspace=None):
         """Return logits per published sequence in its readout order. None from decide means discard."""
         require(self._scope is None, "reentrant step")
         items = tuple(work)
@@ -239,7 +243,7 @@ class Engine:
         self.history.append(self._record)
         self._objects = []
         self._decide = decide
-        self._bound = _bound
+        self._bound, self._workspace = _bound, _workspace
         try:
             with ExitStack() as scope:
                 self._scope = scope
@@ -252,4 +256,4 @@ class Engine:
         finally:
             self._record["calls"] = self.model.calls - first
             self._objects.clear()
-            self._scope = self._decide = self._bound = None
+            self._scope = self._decide = self._bound = self._workspace = None

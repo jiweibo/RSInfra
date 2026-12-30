@@ -40,6 +40,7 @@ class Chunks:
         self.banks = sum(s.mode == "append" for s in model.schema)
         self._waiting, self.rounds = [], []
         self.running = False
+        self.groups.values.on_release = self._remove
         self.reserved = None
         self._run = bind_round(
             {
@@ -63,15 +64,19 @@ class Chunks:
             feature_bytes=self.groups.bytes(), state_slots=len(live) * self.slots, kv_pages=pages * self.banks
         )
 
-    def evict(self, token):
+    def _remove(self, token):
+        # Enforce pins even for direct calls to Features.release, including saved branches.
         require(
             not self.running and all(v.cursor.feature is not token for v, _ in self.store._live()),
-            "pinned or in-flight projection",
+            "busy feature, pinned or in-flight projection",
         )
         self.store.synchronize()
         require(self.groups.entries.get(token.source) is token, "stale eviction")
-        self.groups.values.release(token)
         del self.groups.entries[token.source]
+
+    def evict(self, token):
+        require(self.groups.entries.get(token.source) is token, "stale eviction")
+        self.groups.values.release(token)
 
     def _admit(self, view):
         self.store._check_view(view)

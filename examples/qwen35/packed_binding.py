@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import model_ir
 import native
+import resources
 from executor import lower
 from framework import Implementation, Registry, Request, materialize
 from iree.compiler import ir
@@ -63,7 +64,13 @@ def generate(model, name, rows=None):
         decl.attributes["rsi.artifact"] = ir.StringAttr.get(artifact_id(CATALOG[name]))
         decl.attributes["rsi.rows"] = ir.DenseI64ArrayAttr.get(sorted(rows or ()))
         text = "module {\n" + str(decl) + "\n}"
-    return Implementation(name, contract, SITE, symbol, text, kind="native", target=target, rows=rows)
+    # The closed native ABI is independent of the requesting program's claims.
+    effects = tuple((i, "weight", "read") for i in (1, 2, 3))
+    if name == ROUTED:
+        effects += ((6, "adapter", "read"),)
+    return Implementation(
+        name, contract, SITE, symbol, text, kind="native", target=target, rows=rows, effects=effects
+    )
 
 
 def catalog(model, rows=frozenset({1, 2, 3, 4})):
@@ -93,7 +100,9 @@ def build(model, choice, rows):
         else:
             verify_model(model.c, program, lora=model.lora)
         table = ir.SymbolTable(program.operation)
-        req = Request(choice.contract, SITE, choice.symbol, rows, choice.target)
+        req = Request(
+            choice.contract, SITE, choice.symbol, rows, choice.target, resources.effects(model, SITE)
+        )
         require(choice.mismatch(req) is None, "unsupported binding domain")
         body = materialize(choice, req, {choice.contract: str(table[choice.symbol].type)})
         decl = ir.SymbolTable(body.operation)[choice.symbol]
@@ -118,13 +127,10 @@ def build(model, choice, rows):
             require(choice.rows is None or x.shape[0] in choice.rows, "dispatch outside domain")
             value = callable_(x, gate, up, down, *dynamic)
             require(
-                value.shape == x.shape
-                and value.dtype == x.dtype
-                and value.device == x.device
-                and value.untyped_storage().data_ptr()
-                not in {v.untyped_storage().data_ptr() for v in (x, gate, up, down, *dynamic)},
+                value.shape == x.shape and value.dtype == x.dtype and value.device == x.device,
                 "invalid native return",
             )
+            resources.fresh((value,), (x, gate, up, down, *dynamic), "invalid native return alias")
             returned.append((choice.id, artifact, x.shape[0], value))
             return value
 
