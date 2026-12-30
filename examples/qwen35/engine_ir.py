@@ -29,6 +29,14 @@ class Work:
     ticket: acceptance.Ticket | None = None
 
 
+def host_family(frame_type):
+    return {
+        FRAME: "engine",
+        inputs.frame_type(images=True): "image",
+        inputs.frame_type(memory=True): "memory",
+    }[frame_type]
+
+
 def verify_step(module, contract=model_ir.PACKED, scores_type=SCORES, frame_type=FRAME):
     """Restrict tickets to their intended consumers before resolving any host imports."""
     module.operation.verify()
@@ -72,7 +80,7 @@ def verify_step(module, contract=model_ir.PACKED, scores_type=SCORES, frame_type
         allowed = {"host." + name}
         if name == "finish":
             allowed.add("host.discard")
-        family = "image" if frame_type != FRAME and name != "stage" else "engine"
+        family = host_family(frame_type) if name != "stage" else "engine"
         require(
             fn.is_external
             and "rsi.native" in fn.attributes
@@ -116,7 +124,10 @@ class Engine:
         require(
             model.entry.contract == model.contract
             and model.entry.symbol == "extend"
-            and self.frame_type == inputs.frame_type(images=model.entry.fusion == "inject"),
+            and self.frame_type
+            == inputs.frame_type(
+                images=model.entry.fusion == "inject", memory=model.entry.fusion == "memory"
+            ),
             "incompatible model entry",
         )
         self.store = Store(model) if store is None else store
@@ -130,7 +141,9 @@ class Engine:
             if self.frame_type != FRAME:
                 program = program.replace("tuple<!ids, !ids, !rows, !rows, !ids>", self.frame_type)
                 for name in ("pack", "acquire", "invoke", "finish"):
-                    program = program.replace(f"engine.{name}@1", f"image.{name}@1")
+                    program = program.replace(
+                        f"engine.{name}@1", f"{host_family(self.frame_type)}.{name}@1"
+                    )
         self.text = program
         self.digest = hashlib.sha256(self.text.encode()).hexdigest()
         adapters = {

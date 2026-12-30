@@ -271,6 +271,10 @@ def frozen_config(c):
 class PackedEntry:
     """Shared frame, state, generation and dispatch checks for bound tensor programs."""
 
+    @property
+    def bound_weights(self):
+        return self.weights
+
     def identity(self):
         # Inference tensors have no version counter. Their loader must own an immutable generation.
         return (
@@ -291,13 +295,13 @@ class PackedEntry:
                     w.stride(),
                     None if w.is_inference() else w._version,
                 )
-                for w in self.weights
+                for w in self.bound_weights
             ),
         )
 
     def _bind_weights(self):
         self._identity = self.identity()
-        self._weight_binding = self.generation, sum(w.nbytes for w in self.weights)
+        self._weight_binding = self.generation, sum(w.nbytes for w in self.bound_weights)
 
     def check_identity(self):
         require(self.identity() == self._identity, "stale model or weight generation")
@@ -325,6 +329,8 @@ class PackedEntry:
         sizes = {"T": len(frame.tokens), "B+1": batch + 1, "R": len(frame.readouts)}
         if self.entry.fusion == "inject":
             sizes["F"] = len(frame.rows)
+        elif self.entry.fusion == "memory":
+            sizes["M"] = frame.memory_rows
         operands = self.entry.tensors(values, sizes, self.device)
         self.calls += 1
         scores, *pending = (self._execute if execute is None else execute)(

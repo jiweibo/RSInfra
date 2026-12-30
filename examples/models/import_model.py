@@ -1,4 +1,4 @@
-"""Closed import of the unquantized GPT-NeoX parallel residual ABI (RFC 0021)."""
+"""Pinned family dispatch and the unquantized GPT-NeoX parallel residual ABI (RFC 0021)."""
 
 import hashlib
 import json
@@ -298,6 +298,15 @@ def import_model(root, device="cpu", *, lora=False):
     require(type(raw) is dict, "invalid model configuration")
     if raw.get("model_type") == "qwen3_5":
         return PackedModel(*hf_import.load(root, device), lora=lora)
+    if raw.get("model_type") == "blip":
+        require(
+            lora is False and torch.device(device) == torch.device("cpu"), "BLIP requires CPU without LoRA"
+        )
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blip"))
+        from blip_family import load as load_blip
+        from blip_runtime import Blip
+
+        return Blip(*load_blip(root))
     require(raw.get("model_type") == "gpt_neox", "unknown model family")
     require(lora is False, "NeoX has no adapter ABI")
     config(raw)
