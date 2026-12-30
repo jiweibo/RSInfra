@@ -30,6 +30,18 @@ if __name__ == "__main__":
     run(decode)
     run(decode.replace("1 : i64", "2 : i64"), "one-row decode expansion")
     run(decode.replace("1 : i64", "1 : i32"), "one-row decode expansion")
+    media = (FIXTURES / "media-step.mlir").read_text()
+    run(run(media))
+    for old, new, why in [
+        ("feature_bytes", "kv_pages", "unexpected media budget unit"),
+        ("%patches, %bytes", "%bytes, %patches", "misrouted media budget"),
+        ("@prepare(%work, %lease)", "@prepare(%work, %work)", "broken media lease at prepare"),
+        ("@dispatch(%prepared,", "@dispatch(%work,", "broken media lease at dispatch"),
+        ("@retire(%done,", "@retire(%prepared,", "broken media lease at retire"),
+        ("host.retire", "host.prepare", "invalid media import"),
+        ("return %result", "return %done", "expected retired media receipt"),
+    ]:
+        run(media.replace(old, new), why)
     storage = (FIXTURES / "storage.mlir").read_text()
     run(run(storage))
     copy = next(line for line in storage.splitlines() if "memref.copy %src, %row" in line)

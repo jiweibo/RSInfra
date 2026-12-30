@@ -768,8 +768,55 @@ static LogicalResult verifyCross(func::FuncOp fn) {
   return success();
 }
 
+// Budgets and tickets are all index. Check each unit and use before binding
+// the four host imports, including the dependency on the completed step.
+static LogicalResult verifyMediaRound(func::FuncOp fn) {
+  if (!fn.getBody().hasOneBlock() || fn.getNumArguments() != 6 ||
+      fn.getNumResults() != 1 || !fn.getResultTypes()[0].isIndex() ||
+      fn.getName() != "round" || fn.front().getOperations().size() != 5)
+    return fn.emitError("invalid media round");
+  const StringRef roles[] = {"work", "patches", "feature_bytes", "language_rows",
+                             "state_slots", "kv_pages"};
+  for (unsigned i = 0; i < 6; ++i) {
+    auto role = fn.getArgAttrOfType<StringAttr>(i, "rsi.input");
+    if (!fn.getArgument(i).getType().isIndex() || !role || role.getValue() != roles[i])
+      return fn.emitError("unexpected media budget unit");
+  }
+  const StringRef sites[] = {"reserve", "prepare", "dispatch", "retire"};
+  auto it = fn.front().begin();
+  Value lease, previous = fn.getArgument(0);
+  for (unsigned i = 0; i < 4; ++i, ++it) {
+    auto op = dyn_cast<func::CallOp>(&*it);
+    if (!op || op.getCallee() != sites[i] || tag(op, "rsi.site") != sites[i] ||
+        op.getNumResults() != 1 || !op.getResult(0).getType().isIndex() ||
+        op.getNumOperands() != (i == 0 ? 6u : 2u))
+      return fn.emitError("invalid media call at ") << sites[i];
+    auto decl = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(op, op.getCalleeAttr());
+    if (!decl || !decl.isExternal() || !decl->hasAttr("rsi.native") ||
+        tag(decl, "rsi.impl") != ("host." + sites[i]).str() ||
+        tag(decl, "rsi.contract") != ("media." + sites[i] + "@1").str())
+      return fn.emitError("invalid media import");
+    if (i == 0) {
+      for (unsigned j = 0; j < 6; ++j)
+        if (op.getOperand(j) != fn.getArgument(j))
+          return fn.emitError("misrouted media budget");
+      lease = op.getResult(0);
+    } else {
+      if (op.getOperand(0) != previous || op.getOperand(1) != lease)
+        return fn.emitError("broken media lease at ") << sites[i];
+      previous = op.getResult(0);
+    }
+  }
+  auto ret = dyn_cast<func::ReturnOp>(&*it);
+  if (!ret || ret.getOperand(0) != previous)
+    return fn.emitError("expected retired media receipt");
+  return success();
+}
+
 static LogicalResult verifyFunction(func::FuncOp fn) {
   auto contract = tag(fn, "rsi.contract");
+  if (contract == "engine.media_round@1" && failed(verifyMediaRound(fn)))
+    return failure();
   if (fn->hasAttr("rsi.contract") && contract.empty())
     return fn.emitError("expected a non-empty rsi.contract");
   if ((contract == "storage.gather@1" || contract == "storage.scatter@1") &&
