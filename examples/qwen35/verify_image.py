@@ -60,7 +60,7 @@ def prepare(processor, owner, parts):
 
 
 @torch.inference_mode()
-def run(root, processor_path, device, out):
+def run(root, processor_path, device, out, *, media=None):
     out.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(4)
     model = load_model(root, processor_path, device)
@@ -227,6 +227,9 @@ def run(root, processor_path, device, out):
         return scores
 
     roots = step(("B", "T", "M", "A", "R"), True)
+    if media is not None:
+        routes = [asdict(r) for r in e.routes]
+        expected = {k: db.snapshot(db.view(k)) for k in ("A", "M")}
     a, b = db.view("A"), db.view("B")
     changes = difference(roots["A"][0], roots["B"][0])
     changes["greedy"] = [next_ids[key] for key in ("A", "B")]
@@ -291,6 +294,55 @@ def run(root, processor_path, device, out):
     }
     (out / "image.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
     print("OK", device, "vision", model.encoder.calls, "reuse", model.hits, "changed", changes, flush=True)
+    if media is not None:
+        from media_demo import exercise
+        from rules import MLIR
+
+        media.mkdir(parents=True, exist_ok=False)
+        (media / "media.mlir").write_text(model.media.text)
+        (media / "cross-attention.mlir").write_text((MLIR / "cross-attention.mlir").read_text())
+        # Start new owners after disposing of the original live views and prefix entries.
+        # Drop the ordinary feature cache after minting so the retry must use its handles.
+        before = model.encoder.calls
+        ready = []
+        for name in ("A", "M"):
+            view = db.open(name)
+            data = e.precompute(view, requests[name])
+            check(all(i.patches is None for i in data.images), "retained patch payload")
+            ready.append((view, data))
+        model._features.clear()
+        supplied = e.step(ready, [70, 214, 0, 71, 70, 214])
+        for name in ("A", "M"):
+            compare(supplied[name], roots[name], name + " supplied logits")
+            compare_slots(db.snapshot(db.view(name)), expected[name], name + " supplied slots")
+        handles = [asdict(p.feature) for _, p in ready]
+        for _, data in ready:
+            model.resources.release(data.feature)
+        continuation = e.step([(db.view("A"), Prompt((changes["greedy"][0],)))], [0])["A"]
+        compare(continuation, first_scores, "released projection continuation")
+        compare_slots(db.snapshot(db.view("A")), first_state, "supplied continuation state")
+        check(model.encoder.calls == before and not model.resources._live, "feature recomputation or leak")
+        for name in ("A", "M"):
+            db.close(db.view(name))
+        result = exercise(device)
+        result.update(
+            routes=routes,
+            handles=handles,
+            encodes=model.encoder.calls - before,
+            resumed=continuation.argmax().item(),
+            executions=e.history[-2:],
+        )
+        (media / "media.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+        print(
+            "media",
+            device,
+            result["extents"],
+            "precomputed A/M + decode",
+            result["resumed"],
+            "cross error",
+            max(max(r["max_abs"].values()) for r in result["cross"]),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
@@ -299,5 +351,6 @@ if __name__ == "__main__":
     p.add_argument("--processor", type=Path, required=True)
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--media", type=Path, help="new directory for precomputed and cross-attention evidence")
     args = p.parse_args()
-    run(args.model, args.processor, args.device, args.output)
+    run(args.model, args.processor, args.device, args.output, media=args.media)
